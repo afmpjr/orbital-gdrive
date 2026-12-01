@@ -35,8 +35,10 @@ CACHE_DIR="$HOME/.cache/gdrive-status"
 # Mark a section as warning if its last successful run is older than this many hours.
 STALE_HOURS=36
 
-# Optional: rclone remote queried ONLY when running `gdrive-status --refresh-cache`.
+# Optional: rclone remote and rate limits queried ONLY when running `gdrive-status --refresh-cache`.
 # BACKUP_OFFSITE_REMOTE="gdrive-crypt:"
+# TPSLIMIT=2
+# TPSLIMIT_BURST=1
 
 # Optional: paths to legacy/auxiliary config files if you use separate bisync/backup configs.
 # GDRIVE_BISYNC_CONF="$HOME/.config/gdrive-bisync.conf"

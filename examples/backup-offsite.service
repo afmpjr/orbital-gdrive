@@ -1,0 +1,17 @@
+[Unit]
+Description=Encrypted off-site backup (example unit with post-backup cache refresh)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/.config/backup-offsite.conf
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/backup-offsite
+ExecStart=/usr/bin/flock -E 75 -n %t/gdrive-status.lock /usr/bin/rclone sync %h/Backups gdrive-crypt: --tpslimit 2 --tpslimit-burst 1 --log-level INFO --log-file %h/.local/state/backup-offsite/backup-offsite.log
+# Best-effort post-backup cache refresh for gdrive-status --json (prefix '-' never fails the unit)
+ExecStopPost=-%h/.local/bin/gdrive-status --refresh-cache
+TimeoutStopSec=75s
+# Exit 75 means another job holds the shared lock (not treated as a failure).
+SuccessExitStatus=75

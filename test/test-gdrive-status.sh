@@ -283,7 +283,7 @@ PY
 [[ ! -s "$STUB_RCLONE_LOG" ]] || fail "(1) --json called rclone!"
 ok "(1) never state, schema_version=1, local/export/disk metrics, and --json never calls rclone"
 
-# 2) OK state + log parsing + secret redaction + cache TTL 6h
+# 2) OK state + log parsing + secret redaction + cache TTL 36h
 cat > "$GDRIVE_LOG_DIR/gdrive-bisync-2026-12-01.log" <<'EOF'
 2026-12-01 04:30:00 start mode=run
 2026-12-01 04:30:01 local free space: 372047 MiB at /mnt/storage/user/google-drive (min 10240 MiB)
@@ -345,9 +345,22 @@ PY
 [[ ! -s "$STUB_RCLONE_LOG" ]] || fail "(2) --json called rclone!"
 ok "(2) ok state, counts/summary parsed, NOTICE duplicate ignored, fresh cache read without rclone"
 
-# 3) Expired cache (>6h -> null) + privacy redaction on ERROR/WARN lines
+# 2b) 12h-old cache is still valid under 36h TTL (supports 1x/day post-backup refresh)
 cat > "$GDRIVE_STATUS_CACHE_DIR/remote_size.json" <<'EOF'
-{"checked_at": "2026-12-01T01:00:00Z", "size_bytes": 555666777}
+{"checked_at": "2026-11-30T22:00:00Z", "size_bytes": 555666777}
+EOF
+out="$(STUB_RCLONE_FORBID=1 "$S" --json)"
+python3 - "$out" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["backup"]["remote_size_bytes"] == 555666777, d
+PY
+[[ ! -s "$STUB_RCLONE_LOG" ]] || fail "(2b) --json called rclone!"
+ok "(2b) 12h-old cache remains valid under 36h TTL without calling rclone"
+
+# 3) Expired cache (>36h -> null) + privacy redaction on ERROR/WARN lines
+cat > "$GDRIVE_STATUS_CACHE_DIR/remote_size.json" <<'EOF'
+{"checked_at": "2026-11-29T21:00:00Z", "size_bytes": 555666777}
 EOF
 
 cat > "$GDRIVE_LOG_DIR/gdrive-bisync-2026-12-01.log" <<'EOF'
@@ -554,6 +567,49 @@ human_pt="$(ORBITAL_LANG=pt_BR "$S")"
 grep -q 'estado geral:' <<<"$human_pt" || fail "(7) human pt-BR summary missing expected header"
 ok "(7) log capped at 30 entries and human en/pt-BR summaries work"
 
+# 7b) --refresh-cache respects shared flock, passes/validates --tpslimit, and populates cache for --json without rclone
+: > "$STUB_RCLONE_LOG"
+rm -f "$GDRIVE_STATUS_CACHE_DIR/remote_size.json"
+ref_locked=$(
+  exec 8>"$LOCK_FILE"
+  flock -n 8
+  STUB_RCLONE_FORBID=0 "$S" --refresh-cache
+)
+python3 - "$ref_locked" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["refreshed"] is False and res["exit_code"] == 75, res
+PY
+[[ ! -s "$STUB_RCLONE_LOG" ]] || fail "(7b) --refresh-cache invoked rclone while shared lock was held"
+
+: > "$STUB_RCLONE_LOG"
+ref_ok=$(STUB_RCLONE_FORBID=0 "$S" --refresh-cache)
+python3 - "$ref_ok" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["refreshed"] is True, res
+assert res["remote_size_bytes"] == 987654321, res
+PY
+grep -q '^rclone size --json --tpslimit 2 --tpslimit-burst 1 gdrive-crypt:$' "$STUB_RCLONE_LOG" || fail "(7b) missing default --tpslimit in rclone size call: $(cat "$STUB_RCLONE_LOG")"
+
+: > "$STUB_RCLONE_LOG"
+TPSLIMIT="0" TPSLIMIT_BURST="invalid" STUB_RCLONE_FORBID=0 "$S" --refresh-cache >/dev/null
+grep -q '^rclone size --json --tpslimit 2 --tpslimit-burst 1 gdrive-crypt:$' "$STUB_RCLONE_LOG" || fail "(7b) invalid TPSLIMIT did not fall back to defaults: $(cat "$STUB_RCLONE_LOG")"
+
+: > "$STUB_RCLONE_LOG"
+TPSLIMIT="4" TPSLIMIT_BURST="2" STUB_RCLONE_FORBID=0 "$S" --refresh-cache >/dev/null
+grep -q '^rclone size --json --tpslimit 4 --tpslimit-burst 2 gdrive-crypt:$' "$STUB_RCLONE_LOG" || fail "(7b) custom TPSLIMIT/TPSLIMIT_BURST not honoured: $(cat "$STUB_RCLONE_LOG")"
+
+: > "$STUB_RCLONE_LOG"
+out="$(STUB_RCLONE_FORBID=1 "$S" --json)"
+python3 - "$out" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["backup"]["remote_size_bytes"] == 987654321, d
+PY
+[[ ! -s "$STUB_RCLONE_LOG" ]] || fail "(7b) --json invoked rclone after --refresh-cache!"
+ok "(7b) --refresh-cache respects shared flock & --tpslimit; --json reads refreshed cache without rclone"
+
 # 8) Portability: gdrive-status.conf, auto-detected disk mount from LOCAL_DIR, partial & all not_configured
 (
   unset LOCAL_DIR EXPORT_DIR GDRIVE_LOG_DIR BACKUP_LOG_DIR GDRIVE_PAUSE_FILE GDRIVE_STATUS_DISK_MOUNT || true
@@ -573,9 +629,12 @@ BACKUP_UNIT="my-backup"
 LOCAL_DIR="$W/custom/drive"
 GDRIVE_LOG_DIR="$W/custom/logs"
 SYNC_LOG_PREFIX="my-sync"
+TPSLIMIT="3"
+TPSLIMIT_BURST="2"
 EOF
   write_units custom
   : > "$STUB_DF_LOG"
+  : > "$STUB_RCLONE_LOG"
   export STUB_DF_MOUNT="$W/custom"
   out="$("$S" --json)"
   python3 - "$out" "$W/custom/drive" "$W/custom" <<'PY'
@@ -591,6 +650,8 @@ assert d["backup"]["state"] == "ok", d["backup"]
 assert d["disk"]["mount"] == sys.argv[3], d["disk"]
 PY
   grep -q -- "$W/custom/drive" "$STUB_DF_LOG" || fail "(8) df was not queried on LOCAL_DIR when DISK_MOUNT unset"
+  STUB_RCLONE_FORBID=0 "$S" --refresh-cache >/dev/null
+  grep -q '^rclone size --json --tpslimit 3 --tpslimit-burst 2 gdrive-crypt:$' "$STUB_RCLONE_LOG" || fail "(8) gdrive-status.conf TPSLIMIT/TPSLIMIT_BURST not applied"
 
   # Pause with only my-sync configured must only stop my-sync.timer
   : > "$STUB_SC_LOG"
@@ -632,6 +693,13 @@ PY
   [[ $rc -eq 1 ]] || fail "(8) expected rc=1 for --sync-now when not configured, got $rc"
 )
 ok "(8) portability: gdrive-status.conf, auto disk mount, partial/empty not_configured sections"
+
+# 8b) Example backup unit schedules best-effort --refresh-cache cleanly without personal paths
+EXAMPLE_BACKUP_SVC="$REPO_ROOT/examples/backup-offsite.service"
+grep -qE '^ExecStopPost=-%h/\.local/bin/gdrive-status --refresh-cache$' "$EXAMPLE_BACKUP_SVC" || fail "(8b) examples/backup-offsite.service missing best-effort ExecStopPost=- refresh"
+grep -qE '^TimeoutStopSec=[0-9]+s?$' "$EXAMPLE_BACKUP_SVC" || fail "(8b) examples/backup-offsite.service missing TimeoutStopSec"
+grep -qE '^SuccessExitStatus=75$' "$EXAMPLE_BACKUP_SVC" || fail "(8b) examples/backup-offsite.service missing SuccessExitStatus=75"
+ok "(8b) examples/backup-offsite.service declares best-effort ExecStopPost=- refresh, TimeoutStopSec, and SuccessExitStatus=75"
 
 # 9) Git index mode 100755 and disk +x check
 if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
