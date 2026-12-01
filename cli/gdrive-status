@@ -16,7 +16,7 @@ Configuration:
   Environment variables take precedence over configuration files.
 
 Exit codes:
-  0  Success (including --json when units report errors/not_configured, and --sync-now when lock is busy)
+  0  Success (including --json when units report errors/not_configured, and --sync-now/--refresh-cache when lock is busy)
   1  Command execution failure (e.g. systemd/df failure or explicit action failure)
   2  Invalid CLI usage or arguments
 """
@@ -39,8 +39,10 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
-CACHE_TTL_SECONDS = 6 * 3600
+CACHE_TTL_SECONDS = 36 * 3600
 STALE_HOURS_DEFAULT = 36.0
+DEFAULT_TPSLIMIT = "2"
+DEFAULT_TPSLIMIT_BURST = "1"
 MAX_PAUSE_SECONDS = 7 * 24 * 3600
 DEFAULT_PAUSE_DURATION = "24h"
 MAX_LOG_ENTRIES = 30
@@ -287,6 +289,18 @@ def _resolve_setting(
     return default
 
 
+def _positive_rate_str(raw: str, default: str) -> str:
+    """Return raw if it is a positive numeric rate limit string, else default."""
+    candidate = raw.strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", candidate):
+        try:
+            if float(candidate) > 0:
+                return candidate
+        except ValueError:
+            pass
+    return default
+
+
 def load_paths(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Resolve all configuration paths and unit names with environment overrides taking precedence."""
     e = dict(os.environ if env is None else env)
@@ -453,6 +467,26 @@ def load_paths(env: dict[str, str] | None = None) -> dict[str, Any]:
         "",
         allow_empty=True,
     )
+    tpslimit = _positive_rate_str(
+        _resolve_setting(
+            e,
+            [status_conf, backup_conf],
+            ("GDRIVE_STATUS_TPSLIMIT", "TPSLIMIT"),
+            ("TPSLIMIT", "GDRIVE_STATUS_TPSLIMIT"),
+            DEFAULT_TPSLIMIT,
+        ),
+        DEFAULT_TPSLIMIT,
+    )
+    tpslimit_burst = _positive_rate_str(
+        _resolve_setting(
+            e,
+            [status_conf, backup_conf],
+            ("GDRIVE_STATUS_TPSLIMIT_BURST", "TPSLIMIT_BURST"),
+            ("TPSLIMIT_BURST", "GDRIVE_STATUS_TPSLIMIT_BURST"),
+            DEFAULT_TPSLIMIT_BURST,
+        ),
+        DEFAULT_TPSLIMIT_BURST,
+    )
     stale_raw = _resolve_setting(
         e,
         [status_conf],
@@ -484,6 +518,8 @@ def load_paths(env: dict[str, str] | None = None) -> dict[str, Any]:
         "cache_dir": cache_dir,
         "disk_mount": disk_mount,
         "backup_remote": backup_remote,
+        "tpslimit": tpslimit,
+        "tpslimit_burst": tpslimit_burst,
         "stale_hours": stale_hours,
     }
 
@@ -1103,7 +1139,7 @@ def read_pause_state(
 
 
 def read_remote_size_cache(cache_dir: Path, now: dt.datetime) -> int | None:
-    """Read cached remote_size_bytes if present and fresher than 6 hours (never calls rclone)."""
+    """Read cached remote_size_bytes if present and fresher than 36 hours (never calls rclone)."""
     cache_file = cache_dir / "remote_size.json"
     if not cache_file.is_file():
         return None
@@ -1813,13 +1849,46 @@ def action_refresh_cache(env: dict[str, str] | None = None) -> tuple[int, dict[s
     if not shutil.which("rclone"):
         return 1, {"refreshed": False, "reason": "rclone is not installed"}
 
-    proc = subprocess.run(
-        ["nice", "-n", "19", "ionice", "-c3", "rclone", "size", "--json", remote],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    lock_path = paths["lock_file"]
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd_lock = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0, {
+                "refreshed": False,
+                "reason": "shared lock is held by another sync/export/backup run (exit 75)",
+                "exit_code": 75,
+            }
+        try:
+            proc = subprocess.run(
+                [
+                    "nice",
+                    "-n",
+                    "19",
+                    "ionice",
+                    "-c3",
+                    "rclone",
+                    "size",
+                    "--json",
+                    "--tpslimit",
+                    paths["tpslimit"],
+                    "--tpslimit-burst",
+                    paths["tpslimit_burst"],
+                    remote,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return 1, {"refreshed": False, "reason": "rclone size timed out"}
+        finally:
+            fcntl.flock(fd_lock, fcntl.LOCK_UN)
+    finally:
+        os.close(fd_lock)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "rclone size failed").strip()
         return 1, {"refreshed": False, "reason": redact_message(err)}

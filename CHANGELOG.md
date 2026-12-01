@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2 - 2026-12-01
+
+### Changed
+- Aligned `cli/gdrive-status` cache TTL (`CACHE_TTL_SECONDS`) from `6h` to `36h` (`129600s`), matching `STALE_HOURS_DEFAULT` to support once-daily post-backup cache refreshes without premature expiry.
+- Updated `gdrive-status --refresh-cache` to acquire the shared `flock` non-blocking (exiting `0` with `{"refreshed": false, "exit_code": 75}` when busy) and run a single `rclone size --json --tpslimit <N> --tpslimit-burst <M>` call (defaulting to `2` / `1`, configurable via environment, `~/.config/gdrive-status.conf`, or `backup-offsite.conf` with positive-number validation).
+
+### Added
+- Documented best-effort post-backup cache scheduling via `ExecStopPost=-%h/.local/bin/gdrive-status --refresh-cache` in [docs/gdrive-status.md](docs/gdrive-status.md) and added a portable [examples/backup-offsite.service](examples/backup-offsite.service) example unit.
+- Added hermetic CLI test coverage in `test/test-gdrive-status.sh` for 12h cache validity, >36h cache expiry, `--refresh-cache` lock/rate-limit handling, and zero-`rclone` `--json` guarantees.
+
 ## 0.2.1 - 2026-12-01
 
 ### Fixed

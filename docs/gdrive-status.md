@@ -28,6 +28,8 @@ See [examples/gdrive-status.conf.example](../examples/gdrive-status.conf.example
 | `GDRIVE_STATUS_CACHE_DIR` | `CACHE_DIR` | `~/.cache/gdrive-status` | Directory for `remote_size.json` cache |
 | `GDRIVE_STATUS_STALE_HOURS` | `STALE_HOURS` | `36` | Age threshold before `ok` becomes `warning` |
 | `BACKUP_OFFSITE_REMOTE` | `BACKUP_OFFSITE_REMOTE` | `""` | Remote queried only by `--refresh-cache` |
+| `GDRIVE_STATUS_TPSLIMIT` / `TPSLIMIT` | `TPSLIMIT` | `2` | `--tpslimit` passed to `rclone size` during `--refresh-cache` |
+| `GDRIVE_STATUS_TPSLIMIT_BURST` / `TPSLIMIT_BURST` | `TPSLIMIT_BURST` | `1` | `--tpslimit-burst` passed to `rclone size` during `--refresh-cache` |
 | `ORBITAL_LANG` / `GDRIVE_STATUS_LANG` | — | `en` | Set to `pt` / `pt_BR` for Portuguese output |
 
 ## Optional Sections (`not_configured`)
@@ -54,7 +56,7 @@ gdrive-status --refresh-cache         # Explicitly populate ~/.cache/gdrive-stat
 
 ### Exit codes
 
-- `0`: Success. `gdrive-status --json` **always** exits `0` even when units report `error`, `warning`, or `not_configured`. `--sync-now` also exits `0` with `{"started": false, "exit_code": 75, ...}` when the shared lock is held.
+- `0`: Success. `gdrive-status --json` **always** exits `0` even when units report `error`, `warning`, or `not_configured`. `--sync-now` and `--refresh-cache` also exit `0` with `"exit_code": 75` when the shared lock is busy.
 - `1`: Failure of `gdrive-status` itself (e.g. `systemctl --user` or `df` failure, or an action on an unconfigured unit).
 - `2`: Invalid CLI flags or invalid `--for` duration (`<= 0` or `> 7d`).
 
@@ -147,7 +149,8 @@ Per-unit state (`sync.state`, `export.state`, `backup.state`) is evaluated in st
 ## Privacy & No-Network Guarantee
 
 - `gdrive-status --json` is strictly read-only and **never** invokes `rclone` or calls the Google Drive API.
-- `backup.remote_size_bytes` reads `~/.cache/gdrive-status/remote_size.json` passively and returns `null` when missing or older than 6 hours (`21600s`).
+- `backup.remote_size_bytes` reads `~/.cache/gdrive-status/remote_size.json` passively and returns `null` when missing or older than 36 hours (`129600s`, matching the `36h` stale threshold).
+- To keep the cache fresh without hitting the Drive API from status polls, schedule `gdrive-status --refresh-cache` once daily after your backup completes via `ExecStopPost=-%h/.local/bin/gdrive-status --refresh-cache` (`TimeoutStopSec=75s`, see [examples/backup-offsite.service](../examples/backup-offsite.service)), or run `gdrive-status --refresh-cache` manually. `--refresh-cache` acquires the shared `flock` non-blocking (exiting `0` with `{"refreshed": false, "exit_code": 75}` if busy) and executes a single `rclone size --json --tpslimit 2 --tpslimit-burst 1` call without listing filenames.
 - `log[]` contains at most 30 recent `WARN`/`ERROR` and milestone lines. Personal Drive file names, Drive folder paths, filesystem paths, `.env*` filenames, URLs, and OAuth/secret values are redacted to `<file>`, `<path>`, `<url>`, or `<redacted>` before emission.
 
 ## Pause, Resume, and Manual Sync Semantics
