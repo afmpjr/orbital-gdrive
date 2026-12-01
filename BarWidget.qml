@@ -280,6 +280,18 @@ BarWidget {
     return true
   }
 
+  function openDoc(docPath) {
+    var path = String(docPath || "").trim()
+    if (!path) {
+      root.actionOk = false
+      root.actionMessage = I18n.t("Could not open setup guide.", null, root.locale)
+      actionResultClearTimer.restart()
+      return false
+    }
+    Quickshell.execDetached(["xdg-open", path])
+    return true
+  }
+
   function _finishAction(ok, message) {
     actionTimeoutTimer.stop()
     actionGraceTimer.stop()
@@ -411,7 +423,7 @@ BarWidget {
 
     Rectangle {
       id: statusDot
-      visible: root.overall !== "ok" && root.overall !== "never"
+      visible: root.overall !== "ok" && root.overall !== "never" && root.overall !== "not_configured"
       width: Style.space(8)
       height: Style.space(8)
       radius: width / 2

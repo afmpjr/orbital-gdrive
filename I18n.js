@@ -27,6 +27,7 @@ var pt = {
   "ERROR": "ERRO",
   "PAUSED": "PAUSADO",
   "NEVER RUN": "NUNCA EXECUTOU",
+  "NOT CONFIGURED": "NÃO CONFIGURADO",
   "UNAVAILABLE": "INDISPONÍVEL",
 
   // Unit state labels
@@ -36,6 +37,7 @@ var pt = {
   "Error": "Erro",
   "Paused": "Pausado",
   "Never": "Nunca",
+  "Not configured": "Não configurado",
   "Unavailable": "Indisponível",
 
   // Bar tooltips
@@ -46,6 +48,7 @@ var pt = {
   "Google Drive: Paused (until %s)": "Google Drive: Pausado (até %s)",
   "Google Drive: Paused": "Google Drive: Pausado",
   "Google Drive: Never synced": "Google Drive: Nunca sincronizado",
+  "Google Drive: Not configured": "Google Drive: Não configurado",
   "Google Drive: Status unavailable": "Google Drive: Estado indisponível",
 
   // Header & metadata
@@ -62,6 +65,11 @@ var pt = {
   "Could not read status from gdrive-status (%s).": "Não foi possível ler o estado de gdrive-status (%s).",
   "Waiting for initial status...": "Aguardando primeira leitura…",
   "Future schema version (v%d); some fields may not be displayed.": "Versão futura do esquema (v%d); alguns campos podem não aparecer.",
+  "No systemd units configured": "Nenhuma unit systemd configurada",
+  "Nothing configured yet": "Nada configurado ainda",
+  "No sync, export, or backup systemd user units were found. Configure ~/.config/gdrive-status.conf or follow the setup guide to get started.": "Nenhuma unit systemd de usuário (sync, export ou backup) foi encontrada. Configure ~/.config/gdrive-status.conf ou siga o guia de configuração para começar.",
+  "Open setup guide": "Abrir guia de configuração",
+  "Could not open setup guide.": "Não foi possível abrir o guia de configuração.",
 
   // Sections
   "DRIVE SYNC": "SINCRONIZAÇÃO DO DRIVE",

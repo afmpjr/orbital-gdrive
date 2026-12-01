@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily one-way export of native Google Docs/Sheets/Slides
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/GoogleDrive-Export
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/gdrive-bisync
+ExecStart=/usr/bin/flock -E 75 -n %t/gdrive-status.lock /usr/bin/rclone copy gdrive: %h/GoogleDrive-Export --drive-export-formats docx,xlsx,pptx --drive-skip-shortcuts --drive-skip-dangling-shortcuts --log-level INFO --log-file %h/.local/state/gdrive-bisync/gdrive-export.log
+SuccessExitStatus=75

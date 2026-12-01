@@ -1,0 +1,1924 @@
+#!/usr/bin/env python3
+"""Deterministic status and control CLI for Google Drive sync, export, and off-site backup.
+
+Usage:
+  gdrive-status                          Print a concise human-readable summary
+  gdrive-status --json                   Print stable schema_version=1 JSON status (read-only, no Drive API calls)
+  gdrive-status --sync-now [--with-export]
+                                         Trigger the sync service (and optionally export service afterwards)
+  gdrive-status --pause [--for 24h|7d]   Stop sync/export timers (never backup) and schedule auto-resume
+  gdrive-status --resume                 Start sync/export timers, clear pause file, cancel auto-resume timer
+  gdrive-status --refresh-cache          Explicitly refresh remote_size_bytes cache via rclone size (never called by --json)
+
+Configuration:
+  Reads ~/.config/gdrive-status.conf (or $GDRIVE_STATUS_CONF), falling back to
+  ~/.config/gdrive-bisync.conf and ~/.config/backup-offsite.conf if present.
+  Environment variables take precedence over configuration files.
+
+Exit codes:
+  0  Success (including --json when units report errors/not_configured, and --sync-now when lock is busy)
+  1  Command execution failure (e.g. systemd/df failure or explicit action failure)
+  2  Invalid CLI usage or arguments
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zoneinfo
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+CACHE_TTL_SECONDS = 6 * 3600
+STALE_HOURS_DEFAULT = 36.0
+MAX_PAUSE_SECONDS = 7 * 24 * 3600
+DEFAULT_PAUSE_DURATION = "24h"
+MAX_LOG_ENTRIES = 30
+MAX_LOG_FILES_PER_UNIT = 7
+
+AUTO_RESUME_UNIT = "gdrive-status-auto-resume"
+EXPORT_FOLLOWUP_UNIT = "gdrive-status-export-followup"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SCRIPT_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (.*)$")
+RCLONE_LINE_RE = re.compile(
+    r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) (INFO|NOTICE|WARNING|WARN|ERROR|CRITICAL|DEBUG)\s*:\s*(.*)$"
+)
+SYSTEMD_TS_RE = re.compile(
+    r"^(?:[A-Za-z]{3}\s+)?(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(?:\s+(.+))?$"
+)
+
+# Redaction patterns for log[].message privacy
+URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+SECRET_KV_RE = re.compile(
+    r"\b(token|client_secret|access_token|refresh_token|password|secret|authorization)\s*([:=])\s*[^\s,;\"']+",
+    re.IGNORECASE,
+)
+PATH12_RE = re.compile(r'\b(Path[12])\s+"[^"]*"')
+REMOTE_SUBPATH_RE = re.compile(r"\b([A-Za-z0-9_.-]+(?:\{[^}]+\})?):([^\s\"',;)\]]+)")
+ABS_PATH_RE = re.compile(
+    r"(^|[\s\"'=(;])(/(?:mnt|home|tmp|var|etc|opt|srv|root|run|usr|media)(?:/[^\s\"',;)\]]*)?|/[^\s/\"',;)\]]+/[^\s\"',;)\]]+)"
+)
+REL_PATH_RE = re.compile(r"(?<![<\w/:])([^\s\"'<>()\[\],;=]+/[^\s\"'<>()\[\],;=]+)")
+TILDE_PATH_RE = re.compile(r"(^|[\s\"'=(;])(~/[^\s\"',;)\]]+)")
+DOTENV_RE = re.compile(r"[^\s\"',;(\[]*\.env(?:\.[^\s\"',;)\]]*)?", re.IGNORECASE)
+CONFLICT_FILE_RE = re.compile(r"\S+\.conflict\d+(?:\.\S+)?", re.IGNORECASE)
+QUOTED_RE = re.compile(r'(["\'])([^"\']+)\1')
+SAFE_REL_PATHS = frozenset(
+    {
+        "backup-offsite/gdrive-bisync",
+        "backup-offsite/gdrive-bisync/gdrive-export",
+    }
+)
+
+RCLONE_GENERIC_COLON_RE = re.compile(r"^([^:]+):\s+(.+)$")
+SAFE_RCLONE_PREFIXES = (
+    "failed to",
+    "bisync",
+    "starting",
+    "synching",
+    "copying",
+    "checking",
+    "found",
+    "resync",
+    "validating",
+    "there",
+    "safety abort",
+    "googleapi",
+    "transferred",
+    "checks",
+    "elapsed time",
+    "errors",
+    "deleted",
+    "http",
+    "error ",
+)
+SAFE_QUOTED_TOKENS = frozenset(
+    {
+        "RCLONE_TEST",
+        "gdrive",
+        "gdrive-crypt",
+        "filter",
+        "application/vnd.google-apps.map",
+    }
+)
+
+
+class StatusCommandError(RuntimeError):
+    """Raised when a required host probe (e.g. systemctl or df) fails."""
+
+
+def utc_now(env: dict[str, str] | None = None) -> dt.datetime:
+    """Return current UTC time, honouring GDRIVE_STATUS_NOW for deterministic tests."""
+    source_env = os.environ if env is None else env
+    override = source_env.get("GDRIVE_STATUS_NOW", "").strip()
+    if override:
+        parsed = parse_timestamp(override)
+        if parsed is not None:
+            return parsed
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso_utc(value: dt.datetime | None) -> str | None:
+    """Format a datetime as ISO8601 UTC with Z suffix."""
+    if value is None:
+        return None
+    return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_timestamp(raw: str | None) -> dt.datetime | None:
+    """Parse ISO8601, systemd, script, or rclone timestamps into UTC datetime."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text or text in {"n/a", "-", "0"}:
+        return None
+
+    # ISO8601
+    iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = dt.datetime.fromisoformat(iso_candidate)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        pass
+
+    # rclone YYYY/MM/DD HH:MM:SS
+    if len(text) >= 19 and text[4] == "/" and text[7] == "/":
+        try:
+            naive = dt.datetime.strptime(text[:19], "%Y/%m/%d %H:%M:%S")
+            return naive.replace(tzinfo=dt.datetime.now().astimezone().tzinfo).astimezone(
+                dt.timezone.utc
+            )
+        except ValueError:
+            pass
+
+    # systemd e.g. "Tue 2026-12-01 09:09:33 GMT"
+    match = SYSTEMD_TS_RE.match(text)
+    if match:
+        dt_part, tz_part = match.group(1), (match.group(2) or "").strip()
+        try:
+            naive = dt.datetime.strptime(dt_part, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+        tzinfo: dt.tzinfo | None = None
+        if not tz_part:
+            tzinfo = dt.datetime.now().astimezone().tzinfo
+        elif tz_part.upper() in {"UTC", "GMT", "Z"}:
+            tzinfo = dt.timezone.utc
+        elif re.match(r"^[+-]\d{2}(?::?\d{2})?$", tz_part):
+            sign = 1 if tz_part[0] == "+" else -1
+            digits = tz_part[1:].replace(":", "")
+            hours = int(digits[:2])
+            mins = int(digits[2:4]) if len(digits) == 4 else 0
+            tzinfo = dt.timezone(dt.timedelta(hours=sign * hours, minutes=sign * mins))
+        else:
+            try:
+                tzinfo = zoneinfo.ZoneInfo(tz_part)
+            except Exception:
+                tzinfo = dt.datetime.now().astimezone().tzinfo
+        return naive.replace(tzinfo=tzinfo).astimezone(dt.timezone.utc)
+
+    return None
+
+
+def expand_shell_vars(val: str, env: dict[str, str], parsed: dict[str, str]) -> str:
+    """Expand simple $HOME, $VAR and ${VAR:-default} references without executing shell."""
+    def _lookup(name: str) -> str:
+        if name in env:
+            return env[name]
+        if name in parsed:
+            return parsed[name]
+        if name == "HOME":
+            return str(Path.home())
+        return ""
+
+    def _repl_brace(m: re.Match[str]) -> str:
+        name, default = m.group(1), m.group(2)
+        resolved = _lookup(name)
+        if resolved:
+            return resolved
+        return default if default is not None else ""
+
+    out = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}", _repl_brace, val)
+    out = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", lambda m: _lookup(m.group(1)), out)
+    return out
+
+
+def read_shell_conf(path: Path, env: dict[str, str]) -> dict[str, str]:
+    """Read scalar KEY=VALUE settings from a plain bash configuration file."""
+    result: dict[str, str] = {}
+    if not path.is_file():
+        return result
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+
+    in_array = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if in_array:
+            if ")" in line:
+                in_array = False
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=\(", line):
+            if ")" not in line:
+                in_array = True
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if not m:
+            continue
+        key, raw_val = m.group(1), m.group(2).strip()
+        if raw_val.startswith("'") and raw_val.endswith("'") and len(raw_val) >= 2:
+            val = raw_val[1:-1]
+        elif raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2:
+            val = expand_shell_vars(raw_val[1:-1], env, result)
+        else:
+            # Strip inline comments on unquoted values
+            val = raw_val.split(" #", 1)[0].strip()
+            val = expand_shell_vars(val, env, result)
+        result[key] = val
+    return result
+
+
+def _normalize_unit_base(raw: str | None) -> str:
+    """Strip optional .service/.timer suffix and whitespace from a systemd unit name."""
+    val = (raw or "").strip()
+    for suffix in (".service", ".timer"):
+        if val.endswith(suffix):
+            val = val[: -len(suffix)]
+    return val.strip()
+
+
+def _resolve_setting(
+    env: dict[str, str],
+    confs: list[dict[str, str]],
+    env_keys: tuple[str, ...],
+    conf_keys: tuple[str, ...],
+    default: str,
+    allow_empty: bool = False,
+) -> str:
+    """Resolve a setting with precedence env > status_conf > auxiliary confs > default."""
+    for key in env_keys:
+        if key in env:
+            val = env[key].strip()
+            if allow_empty or val:
+                return val
+    for conf in confs:
+        for key in conf_keys:
+            if key in conf:
+                val = conf[key].strip()
+                if allow_empty or val:
+                    return val
+    return default
+
+
+def load_paths(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Resolve all configuration paths and unit names with environment overrides taking precedence."""
+    e = dict(os.environ if env is None else env)
+    home = Path(e.get("HOME") or Path.home())
+
+    status_conf_path = Path(
+        e.get("GDRIVE_STATUS_CONF") or (home / ".config" / "gdrive-status.conf")
+    )
+    status_conf = read_shell_conf(status_conf_path, e)
+
+    bisync_conf_path = Path(
+        e.get("GDRIVE_BISYNC_CONF")
+        or status_conf.get("GDRIVE_BISYNC_CONF")
+        or (home / ".config" / "gdrive-bisync.conf")
+    )
+    backup_conf_path = Path(
+        e.get("BACKUP_OFFSITE_CONF")
+        or status_conf.get("BACKUP_OFFSITE_CONF")
+        or (home / ".config" / "backup-offsite.conf")
+    )
+
+    bisync_conf = read_shell_conf(bisync_conf_path, e)
+    backup_conf = read_shell_conf(backup_conf_path, e)
+
+    sync_unit = _normalize_unit_base(
+        _resolve_setting(
+            e,
+            [status_conf],
+            ("GDRIVE_STATUS_SYNC_UNIT", "SYNC_UNIT"),
+            ("SYNC_UNIT", "GDRIVE_STATUS_SYNC_UNIT"),
+            "gdrive-bisync",
+            allow_empty=True,
+        )
+    )
+    export_unit = _normalize_unit_base(
+        _resolve_setting(
+            e,
+            [status_conf],
+            ("GDRIVE_STATUS_EXPORT_UNIT", "EXPORT_UNIT"),
+            ("EXPORT_UNIT", "GDRIVE_STATUS_EXPORT_UNIT"),
+            "gdrive-export",
+            allow_empty=True,
+        )
+    )
+    backup_unit = _normalize_unit_base(
+        _resolve_setting(
+            e,
+            [status_conf],
+            ("GDRIVE_STATUS_BACKUP_UNIT", "BACKUP_UNIT"),
+            ("BACKUP_UNIT", "GDRIVE_STATUS_BACKUP_UNIT"),
+            "backup-offsite",
+            allow_empty=True,
+        )
+    )
+
+    sync_log_prefix = _resolve_setting(
+        e,
+        [status_conf],
+        ("GDRIVE_STATUS_SYNC_LOG_PREFIX", "SYNC_LOG_PREFIX"),
+        ("SYNC_LOG_PREFIX", "GDRIVE_STATUS_SYNC_LOG_PREFIX"),
+        sync_unit or "gdrive-bisync",
+    )
+    export_log_prefix = _resolve_setting(
+        e,
+        [status_conf],
+        ("GDRIVE_STATUS_EXPORT_LOG_PREFIX", "EXPORT_LOG_PREFIX"),
+        ("EXPORT_LOG_PREFIX", "GDRIVE_STATUS_EXPORT_LOG_PREFIX"),
+        export_unit or "gdrive-export",
+    )
+    backup_log_prefix = _resolve_setting(
+        e,
+        [status_conf],
+        ("GDRIVE_STATUS_BACKUP_LOG_PREFIX", "BACKUP_LOG_PREFIX"),
+        ("BACKUP_LOG_PREFIX", "GDRIVE_STATUS_BACKUP_LOG_PREFIX"),
+        backup_unit or "backup-offsite",
+    )
+
+    local_dir = Path(
+        _resolve_setting(
+            e,
+            [status_conf, bisync_conf],
+            ("LOCAL_DIR", "GDRIVE_STATUS_LOCAL_DIR"),
+            ("LOCAL_DIR", "GDRIVE_STATUS_LOCAL_DIR"),
+            str(home / "GoogleDrive"),
+        )
+    )
+    export_dir = Path(
+        _resolve_setting(
+            e,
+            [status_conf, bisync_conf],
+            ("EXPORT_DIR", "GDRIVE_STATUS_EXPORT_DIR"),
+            ("EXPORT_DIR", "GDRIVE_STATUS_EXPORT_DIR"),
+            str(home / "GoogleDrive-Export"),
+        )
+    )
+    gdrive_log_dir = Path(
+        _resolve_setting(
+            e,
+            [status_conf, bisync_conf],
+            ("GDRIVE_LOG_DIR", "GDRIVE_STATUS_LOG_DIR"),
+            ("GDRIVE_LOG_DIR", "LOG_DIR"),
+            str(home / ".local" / "state" / (sync_unit or "gdrive-bisync")),
+        )
+    )
+    export_log_dir = Path(
+        _resolve_setting(
+            e,
+            [status_conf],
+            ("GDRIVE_STATUS_EXPORT_LOG_DIR", "EXPORT_LOG_DIR"),
+            ("EXPORT_LOG_DIR", "GDRIVE_STATUS_EXPORT_LOG_DIR"),
+            str(gdrive_log_dir),
+        )
+    )
+    backup_log_dir = Path(
+        _resolve_setting(
+            e,
+            [status_conf, backup_conf],
+            ("BACKUP_LOG_DIR", "GDRIVE_STATUS_BACKUP_LOG_DIR"),
+            ("BACKUP_LOG_DIR", "LOG_DIR"),
+            str(home / ".local" / "state" / (backup_unit or "backup-offsite")),
+        )
+    )
+    runtime_dir = e.get("XDG_RUNTIME_DIR") or "/tmp"
+    lock_file = Path(
+        _resolve_setting(
+            e,
+            [status_conf, bisync_conf, backup_conf],
+            ("LOCK_FILE", "GDRIVE_STATUS_LOCK_FILE"),
+            ("LOCK_FILE", "GDRIVE_STATUS_LOCK_FILE"),
+            str(Path(runtime_dir) / "gdrive-status.lock"),
+        )
+    )
+    pause_file = Path(
+        _resolve_setting(
+            e,
+            [status_conf],
+            ("GDRIVE_PAUSE_FILE", "GDRIVE_STATUS_PAUSE_FILE"),
+            ("PAUSE_FILE", "GDRIVE_PAUSE_FILE"),
+            str(gdrive_log_dir / "paused.json"),
+        )
+    )
+    cache_dir = Path(
+        _resolve_setting(
+            e,
+            [status_conf],
+            ("GDRIVE_STATUS_CACHE_DIR",),
+            ("CACHE_DIR", "GDRIVE_STATUS_CACHE_DIR"),
+            str(home / ".cache" / "gdrive-status"),
+        )
+    )
+    disk_mount = _resolve_setting(
+        e,
+        [status_conf],
+        ("GDRIVE_STATUS_DISK_MOUNT", "DISK_MOUNT"),
+        ("DISK_MOUNT", "GDRIVE_STATUS_DISK_MOUNT"),
+        "",
+        allow_empty=True,
+    )
+    backup_remote = _resolve_setting(
+        e,
+        [status_conf, backup_conf],
+        ("BACKUP_OFFSITE_REMOTE",),
+        ("BACKUP_OFFSITE_REMOTE",),
+        "",
+        allow_empty=True,
+    )
+    stale_raw = _resolve_setting(
+        e,
+        [status_conf],
+        ("GDRIVE_STATUS_STALE_HOURS",),
+        ("STALE_HOURS", "GDRIVE_STATUS_STALE_HOURS"),
+        str(STALE_HOURS_DEFAULT),
+    )
+    try:
+        stale_hours = float(stale_raw)
+    except ValueError:
+        stale_hours = STALE_HOURS_DEFAULT
+
+    return {
+        "home": home,
+        "status_conf_path": status_conf_path,
+        "sync_unit": sync_unit,
+        "export_unit": export_unit,
+        "backup_unit": backup_unit,
+        "sync_log_prefix": sync_log_prefix,
+        "export_log_prefix": export_log_prefix,
+        "backup_log_prefix": backup_log_prefix,
+        "local_dir": local_dir,
+        "export_dir": export_dir,
+        "gdrive_log_dir": gdrive_log_dir,
+        "export_log_dir": export_log_dir,
+        "backup_log_dir": backup_log_dir,
+        "lock_file": lock_file,
+        "pause_file": pause_file,
+        "cache_dir": cache_dir,
+        "disk_mount": disk_mount,
+        "backup_remote": backup_remote,
+        "stale_hours": stale_hours,
+    }
+
+
+def systemctl_cmd(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Execute systemctl --user (or GDRIVE_STATUS_SYSTEMCTL override) safely."""
+    sc_bin = os.environ.get("GDRIVE_STATUS_SYSTEMCTL", "").strip()
+    base = sc_bin.split() if sc_bin else ["systemctl", "--user"]
+    try:
+        proc = subprocess.run(
+            [*base, *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StatusCommandError(f"failed to run systemctl: {exc}") from exc
+    if check and proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise StatusCommandError(f"systemctl {' '.join(args)} failed (rc={proc.returncode}): {err}")
+    return proc
+
+
+def fetch_systemd_units(units: list[str]) -> dict[str, dict[str, str]]:
+    """Query systemd properties for all target units in one batch call."""
+    if not units:
+        return {}
+    props = [
+        "Id",
+        "LoadState",
+        "ActiveState",
+        "SubState",
+        "UnitFileState",
+        "Result",
+        "ExecMainStatus",
+        "ExecMainStartTimestamp",
+        "ExecMainExitTimestamp",
+        "NextElapseUSecRealtime",
+        "LastTriggerUSec",
+    ]
+    args = ["show", *units]
+    for p in props:
+        args.extend(["-p", p])
+    proc = systemctl_cmd(args, check=True)
+    parsed: dict[str, dict[str, str]] = {}
+    blocks = [b for b in proc.stdout.strip().split("\n\n") if b.strip()]
+    for idx, block in enumerate(blocks):
+        entry: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                entry[k.strip()] = v.strip()
+        unit_id = entry.get("Id") or (units[idx] if idx < len(units) else f"unit-{idx}")
+        parsed[unit_id] = entry
+    for u in units:
+        parsed.setdefault(u, {"Id": u, "LoadState": "not-found", "ActiveState": "inactive"})
+    return parsed
+
+
+def unit_exists(units: dict[str, dict[str, str]], base_name: str) -> bool:
+    """Return True when either <base>.service or <base>.timer exists in systemd."""
+    if not base_name:
+        return False
+    svc = units.get(f"{base_name}.service", {})
+    tmr = units.get(f"{base_name}.timer", {})
+    return (
+        svc.get("LoadState", "not-found") not in ("", "not-found")
+        or tmr.get("LoadState", "not-found") not in ("", "not-found")
+    )
+
+
+def timer_exists(units: dict[str, dict[str, str]], base_name: str) -> bool:
+    """Return True when <base>.timer exists in systemd."""
+    if not base_name:
+        return False
+    tmr = units.get(f"{base_name}.timer", {})
+    return tmr.get("LoadState", "not-found") not in ("", "not-found")
+
+
+def systemd_last_run(unit_props: dict[str, str]) -> dict[str, Any] | None:
+    """Build a last_run dict from systemd service properties if available and completed."""
+    if unit_props.get("LoadState") == "not-found":
+        return None
+    active = unit_props.get("ActiveState", "")
+    start_dt = parse_timestamp(unit_props.get("ExecMainStartTimestamp"))
+    exit_dt = parse_timestamp(unit_props.get("ExecMainExitTimestamp"))
+    if start_dt is None:
+        return None
+    # While actively running with no exit timestamp yet, do not fabricate a finished run.
+    if active in {"active", "activating", "reloading"} and exit_dt is None:
+        return None
+
+    try:
+        exit_code = int(unit_props.get("ExecMainStatus") or 0)
+    except ValueError:
+        exit_code = 1
+    result_str = unit_props.get("Result", "")
+    success = (result_str == "success") or (exit_code in (0, 75))
+    duration_s: int | None = None
+    if exit_dt is not None:
+        duration_s = max(0, int(round((exit_dt - start_dt).total_seconds())))
+    return {
+        "started_at": iso_utc(start_dt),
+        "finished_at": iso_utc(exit_dt),
+        "duration_s": duration_s,
+        "result": "success" if success else "failed",
+        "exit_code": exit_code,
+        "_started_dt": start_dt,
+        "_finished_dt": exit_dt or start_dt,
+    }
+
+
+def redact_message(raw: str, is_rclone: bool = False) -> str:
+    """Redact personal Drive filenames, folder paths, .env names, URLs, and secrets."""
+    msg = ANSI_RE.sub("", raw).strip()
+    if not msg:
+        return ""
+
+    msg = URL_RE.sub("<url>", msg)
+    msg = SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", msg)
+    msg = PATH12_RE.sub(lambda m: f'{m.group(1)} "<path>"', msg)
+
+    if is_rclone:
+        m_obj = RCLONE_GENERIC_COLON_RE.match(msg)
+        if m_obj:
+            prefix, rest = m_obj.group(1).strip(), m_obj.group(2).strip()
+            if not prefix.lower().startswith(SAFE_RCLONE_PREFIXES):
+                msg = f"<file>: {rest}"
+
+    msg = re.sub(r"(remote retention:\s+removing\s+)\S+", r"\1<path>", msg)
+    msg = re.sub(r"(stage=shared_postgres\s+dump\s+)\S+(\s+failed)", r"\1<file>\2", msg)
+    msg = re.sub(r"(transfer failed for\s+)\S+", r"\1<file>", msg)
+    msg = re.sub(r"(renaming\s+(?:Path[12]\s+)?to\s+)\S+", r"\1<file>", msg, flags=re.IGNORECASE)
+    msg = REMOTE_SUBPATH_RE.sub(r"\1:<path>", msg)
+    msg = ABS_PATH_RE.sub(lambda m: f"{m.group(1)}<path>", msg)
+    msg = TILDE_PATH_RE.sub(lambda m: f"{m.group(1)}<path>", msg)
+    msg = DOTENV_RE.sub("<file>", msg)
+    msg = CONFLICT_FILE_RE.sub("<file>", msg)
+
+    def _redact_rel_path(m: re.Match[str]) -> str:
+        tok = m.group(1)
+        if tok in SAFE_REL_PATHS or tok.startswith(("application/vnd.", "<")):
+            return tok
+        return "<path>"
+
+    msg = REL_PATH_RE.sub(_redact_rel_path, msg)
+
+    def _redact_quoted(m: re.Match[str]) -> str:
+        quote, inner = m.group(1), m.group(2)
+        if inner in SAFE_QUOTED_TOKENS or inner in {"<path>", "<file>", "<url>"}:
+            return m.group(0)
+        if "/" in inner or "\\" in inner or "." in inner:
+            token = "<path>" if "/" in inner or "\\" in inner else "<file>"
+            return f"{quote}{token}{quote}"
+        return m.group(0)
+
+    msg = QUOTED_RE.sub(_redact_quoted, msg)
+    return msg
+
+
+def _is_relevant_log_line(unit: str, level: str, raw_body: str, is_rclone: bool) -> tuple[bool, str]:
+    """Decide whether a log line belongs in log[] and normalise its level to INFO|WARN|ERROR."""
+    low = raw_body.lower()
+    if level in {"ERROR", "CRITICAL"}:
+        return True, "ERROR"
+    if level in {"WARN", "WARNING"}:
+        return True, "WARN"
+
+    if is_rclone:
+        if "duplicate object found" in low or "duplicate directory found" in low:
+            return False, "INFO"
+        if ": copied (" in low or "skipped copy as --dry-run" in low:
+            return False, "INFO"
+        if "conflict" in low and (
+            "renaming" in low or "conflict" in low.split(":", 1)[-1].lower()
+        ):
+            return True, "WARN"
+        milestones = (
+            "bisync successful",
+            "there was nothing to transfer",
+            "safety abort",
+            "cannotdownloadabusivefile",
+            "found 1 matching",
+        )
+        if any(m in low for m in milestones):
+            return True, "WARN" if "safety abort" in low else "INFO"
+        return False, "INFO"
+
+    # Script lines
+    if "holds the lock; exiting" in low:
+        return True, "WARN"
+    if raw_body.startswith("ERROR:"):
+        return True, "ERROR"
+    if raw_body.startswith("WARN:"):
+        return True, "WARN"
+
+    milestones = (
+        "start mode=run",
+        "start mode=resync",
+        "finished ok",
+        "finished with errors",
+        "local free space:",
+        "remote free space:",
+        "planned upload:",
+        "native google documents listed for export:",
+        "shared_postgres:",
+        "ai-memory:",
+        "env files:",
+        "check-access sentinels verified",
+    )
+    if any(m in low for m in milestones):
+        return True, "ERROR" if "finished with errors" in low else "INFO"
+    return False, "INFO"
+
+
+def _parse_log_files(log_dir: Path, prefix: str) -> list[dict[str, Any]]:
+    """Read and parse recent daily logs (or single <prefix>.log) for one unit."""
+    if not prefix or not log_dir.is_dir():
+        return []
+    files = sorted(log_dir.glob(f"{prefix}-*.log"))[-MAX_LOG_FILES_PER_UNIT:]
+    if not files:
+        single = log_dir / f"{prefix}.log"
+        if single.is_file():
+            files = [single]
+    records: list[dict[str, Any]] = []
+    last_ts: dt.datetime | None = None
+    for fpath in files:
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            clean = ANSI_RE.sub("", raw_line)
+            m_script = SCRIPT_LINE_RE.match(clean)
+            if m_script:
+                ts_dt = parse_timestamp(m_script.group(1))
+                body = m_script.group(2).strip()
+                last_ts = ts_dt or last_ts
+                lvl = "INFO"
+                if body.startswith("ERROR:"):
+                    lvl = "ERROR"
+                elif body.startswith("WARN:"):
+                    lvl = "WARN"
+                records.append(
+                    {"ts_dt": ts_dt, "level": lvl, "body": body, "is_rclone": False}
+                )
+                continue
+
+            m_rc = RCLONE_LINE_RE.match(clean)
+            if m_rc:
+                ts_dt = parse_timestamp(m_rc.group(1))
+                lvl = m_rc.group(2).upper()
+                body = m_rc.group(3).strip()
+                last_ts = ts_dt or last_ts
+                records.append(
+                    {"ts_dt": ts_dt, "level": lvl, "body": body, "is_rclone": True}
+                )
+                continue
+
+            # Multiline rclone stats lines (follow NOTICE:/INFO : header)
+            stripped = clean.strip()
+            if stripped and last_ts is not None:
+                records.append(
+                    {
+                        "ts_dt": last_ts,
+                        "level": "STATS",
+                        "body": stripped,
+                        "is_rclone": True,
+                    }
+                )
+    return records
+
+
+def _extract_runs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Segment log records into discrete real runs (excluding --check and --dry-run)."""
+    runs: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+
+    for rec in records:
+        body = rec["body"]
+        is_rclone = rec["is_rclone"]
+        ts_dt = rec["ts_dt"]
+
+        if not is_rclone and body.startswith("start mode="):
+            mode = body.split("=", 1)[1].strip()
+            if mode in {"run", "resync"}:
+                if current is not None and current["finished_dt"] is None:
+                    # Previous run crashed or was killed mid-flight
+                    current["finished_dt"] = current["last_dt"] or ts_dt
+                    current["result"] = "failed"
+                    current["exit_code"] = 1
+                    runs.append(current)
+                current = {
+                    "mode": mode,
+                    "started_dt": ts_dt,
+                    "finished_dt": None,
+                    "last_dt": ts_dt,
+                    "result": None,
+                    "exit_code": None,
+                    "records": [rec],
+                }
+            else:
+                # check / dry-run: close nothing, ignore for real run state
+                if current is not None and current["finished_dt"] is None:
+                    current["finished_dt"] = current["last_dt"]
+                    current["result"] = "failed"
+                    current["exit_code"] = 1
+                    runs.append(current)
+                    current = None
+            continue
+
+        if current is None:
+            continue
+
+        current["records"].append(rec)
+        if ts_dt is not None:
+            current["last_dt"] = ts_dt
+
+        if not is_rclone:
+            if body.startswith("finished OK"):
+                current["finished_dt"] = ts_dt
+                current["result"] = "success"
+                current["exit_code"] = 0
+                runs.append(current)
+                current = None
+            elif body.startswith("finished WITH ERRORS"):
+                current["finished_dt"] = ts_dt
+                current["result"] = "failed"
+                current["exit_code"] = 1
+                runs.append(current)
+                current = None
+            elif re.match(r"^ERROR:\s+(?:bisync|export|sync|backup)\s+failed\b", body):
+                m_rc = re.search(r"\brc=(\d+)", body)
+                current["finished_dt"] = ts_dt
+                current["result"] = "failed"
+                current["exit_code"] = int(m_rc.group(1)) if m_rc else 1
+                runs.append(current)
+                current = None
+
+    if current is not None:
+        # Unfinished in log (either currently running or crashed mid-run)
+        runs.append(current)
+    return runs
+
+
+def _summarise_sync_run(run: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+    """Compute last_counts and warning flag from a bisync log run."""
+    if run is None:
+        return {"transferred": None, "deleted": None, "conflicts": None, "errors": 0}, False
+
+    transferred: int | None = None
+    deleted: int | None = None
+    conflicts = 0
+    rclone_errors = 0
+    script_errors = 0
+    has_stats = False
+    has_warning = False
+
+    for rec in run["records"]:
+        body = rec["body"]
+        lvl = rec["level"]
+        is_rclone = rec["is_rclone"]
+        low = body.lower()
+
+        if lvl in {"WARN", "WARNING"}:
+            has_warning = True
+        if lvl in {"ERROR", "CRITICAL"}:
+            script_errors += 1
+
+        if is_rclone:
+            if "there was nothing to transfer" in low:
+                transferred = 0
+                has_stats = True
+            elif re.match(r"^Transferred:\s*0\s+B\s*/\s*0\s+B\b", body):
+                if transferred is None:
+                    transferred = 0
+                has_stats = True
+            elif m_tr := re.match(r"^Transferred:\s*(\d+)\s*/\s*\d+", body):
+                transferred = int(m_tr.group(1))
+                has_stats = True
+            elif m_del := re.match(r"^Deleted:\s*(\d+)", body):
+                deleted = int(m_del.group(1))
+                has_stats = True
+            elif m_err := re.match(r"^Errors:\s*(\d+)", body):
+                rclone_errors = max(rclone_errors, int(m_err.group(1)))
+                has_stats = True
+            elif re.match(r"^(?:Checks|Elapsed time):", body):
+                has_stats = True
+
+            if ("conflict" in low or ".conflict" in low) and "comparison settings" not in low:
+                if not body.startswith("{"):
+                    conflicts += 1
+
+    if run.get("result") == "success" or has_stats:
+        if transferred is None:
+            transferred = 0
+        if deleted is None:
+            deleted = 0
+
+    errors = max(rclone_errors, script_errors)
+    if conflicts > 0:
+        has_warning = True
+    return {
+        "transferred": transferred,
+        "deleted": deleted,
+        "conflicts": conflicts if run is not None else None,
+        "errors": errors,
+    }, has_warning
+
+
+def _summarise_export_run(run: dict[str, Any] | None) -> tuple[bool, int]:
+    """Return (has_warning, errors) for an export log run."""
+    if run is None:
+        return False, 0
+    has_warning = False
+    errors = 0
+    for rec in run["records"]:
+        if rec["level"] in {"WARN", "WARNING"}:
+            has_warning = True
+        if rec["level"] in {"ERROR", "CRITICAL"}:
+            errors += 1
+    return has_warning, errors
+
+
+def _summarise_backup_run(run: dict[str, Any] | None) -> tuple[dict[str, Any], bool, int]:
+    """Extract backup last_log_summary, warning flag, and error count from a backup run."""
+    summary: dict[str, Any] = {
+        "postgres_dumps": None,
+        "ai_memory_archives": None,
+        "env_sent": None,
+        "env_failed": None,
+        "failed_stages": [],
+    }
+    if run is None:
+        return summary, False, 0
+
+    has_warning = False
+    errors = 0
+    failed_stages: list[str] = []
+    for rec in run["records"]:
+        body = rec["body"]
+        lvl = rec["level"]
+        if lvl in {"WARN", "WARNING"}:
+            has_warning = True
+        if lvl in {"ERROR", "CRITICAL"}:
+            errors += 1
+        if m := re.match(r"^shared_postgres:\s+\d+\s+dump\(s\) processed,\s+(\d+)\s+sent,\s+(\d+)\s+failed", body):
+            summary["postgres_dumps"] = int(m.group(1))
+        elif m := re.match(r"^ai-memory:\s+\d+\s+archive created\s+\(\d+\s+bytes\),\s+(\d+)\s+sent,\s+(\d+)\s+failed", body):
+            summary["ai_memory_archives"] = int(m.group(1))
+        elif body.startswith("ai-memory: skipped"):
+            summary["ai_memory_archives"] = 0
+        elif m := re.match(r"^env files:\s+\d+\s+listed,\s+(\d+)\s+sent,\s+(\d+)\s+missing,\s+(\d+)\s+failed", body):
+            summary["env_sent"] = int(m.group(1))
+            summary["env_failed"] = int(m.group(2)) + int(m.group(3))
+        elif m := re.search(r"failed_stages=([^\)]+)", body):
+            for st in m.group(1).strip().split():
+                if st not in failed_stages:
+                    failed_stages.append(st)
+        elif m := re.search(r"stage=([A-Za-z0-9_]+)", body):
+            if lvl == "ERROR" and m.group(1) not in failed_stages:
+                failed_stages.append(m.group(1))
+
+    summary["failed_stages"] = failed_stages
+    return summary, has_warning, errors
+
+
+def _log_run_to_last_run(run: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Convert a completed log run to the last_run JSON contract shape."""
+    if run is None or run.get("result") is None or run.get("started_dt") is None:
+        return None
+    start_dt = run["started_dt"]
+    fin_dt = run.get("finished_dt") or start_dt
+    dur = max(0, int(round((fin_dt - start_dt).total_seconds())))
+    return {
+        "started_at": iso_utc(start_dt),
+        "finished_at": iso_utc(fin_dt),
+        "duration_s": dur,
+        "result": run["result"],
+        "exit_code": run.get("exit_code", 0 if run["result"] == "success" else 1),
+        "_started_dt": start_dt,
+        "_finished_dt": fin_dt,
+    }
+
+
+def _choose_last_run(
+    sys_run: dict[str, Any] | None, log_run: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Pick the most recent completed run between systemd properties and log records."""
+    from_log = _log_run_to_last_run(log_run)
+    if sys_run is None:
+        return from_log
+    if from_log is None:
+        return sys_run
+    # Prefer whichever started more recently; ties go to systemd (authoritative exit code)
+    if from_log["_started_dt"] > sys_run["_started_dt"]:
+        return from_log
+    return sys_run
+
+
+def _strip_internal_run_keys(run: dict[str, Any] | None) -> dict[str, Any] | None:
+    if run is None:
+        return None
+    return {
+        "started_at": run["started_at"],
+        "finished_at": run["finished_at"],
+        "duration_s": run["duration_s"],
+        "result": run["result"],
+        "exit_code": run["exit_code"],
+    }
+
+
+def scan_dir_stats(path: Path) -> tuple[int | None, int]:
+    """Return (file_count, total_bytes) recursively without following symlinks."""
+    if not path.is_dir():
+        return None, 0
+    files = 0
+    total = 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            files += 1
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return files, total
+
+
+def _existing_path_for_df(candidates: list[Path]) -> str:
+    """Return the first existing path (or nearest existing ancestor) for df queries."""
+    for candidate in candidates:
+        cur = candidate
+        while True:
+            if cur.exists():
+                return str(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return "/"
+
+
+def query_disk(target: str) -> dict[str, Any]:
+    """Query disk space for target path via df and resolve its filesystem mount point."""
+    for flags in (["-PB1"], ["-Pk"]):
+        try:
+            proc = subprocess.run(
+                ["df", *flags, target],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise StatusCommandError(f"failed to execute df: {exc}") from exc
+        if proc.returncode == 0:
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                cols = lines[1].split(None, 5)
+                if len(cols) >= 5 and cols[1].isdigit() and cols[2].isdigit() and cols[3].isdigit():
+                    mult = 1 if flags == ["-PB1"] else 1024
+                    total = int(cols[1]) * mult
+                    used = int(cols[2]) * mult
+                    free = int(cols[3]) * mult
+                    denom = used + free
+                    if denom > 0:
+                        used_pct = round((used / denom) * 100.0, 1)
+                    else:
+                        pct_str = cols[4].rstrip("%")
+                        used_pct = float(pct_str) if pct_str else 0.0
+                    mount_point = cols[5].strip() if len(cols) >= 6 and cols[5].strip() else target
+                    return {
+                        "mount": mount_point,
+                        "total_bytes": total,
+                        "free_bytes": free,
+                        "used_percent": used_pct,
+                    }
+    raise StatusCommandError(f"df failed for path '{target}'")
+
+
+def read_pause_state(
+    pause_file: Path,
+    configured_timer_states: list[bool],
+    now: dt.datetime,
+) -> dict[str, Any]:
+    """Determine paused state; paused is True only when pause metadata is valid and configured timers are stopped."""
+    if not configured_timer_states or not pause_file.is_file():
+        return {"is_paused": False, "since": None, "resume_at": None}
+    try:
+        data = json.loads(pause_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"is_paused": False, "since": None, "resume_at": None}
+
+    since_dt = parse_timestamp(data.get("since"))
+    resume_dt = parse_timestamp(data.get("resume_at"))
+    if resume_dt is None or resume_dt <= now:
+        return {"is_paused": False, "since": None, "resume_at": None}
+
+    # Contract: paused only if configured sync/export timers are actually stopped
+    if any(configured_timer_states):
+        return {"is_paused": False, "since": None, "resume_at": None}
+
+    return {
+        "is_paused": True,
+        "since": iso_utc(since_dt),
+        "resume_at": iso_utc(resume_dt),
+    }
+
+
+def read_remote_size_cache(cache_dir: Path, now: dt.datetime) -> int | None:
+    """Read cached remote_size_bytes if present and fresher than 6 hours (never calls rclone)."""
+    cache_file = cache_dir / "remote_size.json"
+    if not cache_file.is_file():
+        return None
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    checked_at = parse_timestamp(data.get("checked_at"))
+    size_bytes = data.get("size_bytes")
+    if checked_at is None or not isinstance(size_bytes, int) or isinstance(size_bytes, bool):
+        return None
+    age = (now - checked_at).total_seconds()
+    if age < 0 or age > CACHE_TTL_SECONDS:
+        return None
+    return size_bytes
+
+
+def compute_unit_state(
+    *,
+    service_props: dict[str, str],
+    timer_active: bool,
+    last_run: dict[str, Any] | None,
+    has_warning: bool,
+    errors: int,
+    is_paused: bool,
+    now: dt.datetime,
+    stale_hours: float,
+) -> str:
+    """Compute state for sync/export/backup following precedence rules."""
+    active_state = service_props.get("ActiveState", "")
+    if active_state in {"active", "activating", "reloading"}:
+        return "syncing"
+    if is_paused:
+        return "paused"
+    if last_run is None:
+        return "never"
+    if last_run["result"] != "success" and last_run["exit_code"] not in (0, 75):
+        return "error"
+    if not timer_active:
+        return "warning"
+    if has_warning or errors > 0:
+        return "warning"
+    ref_dt = last_run.get("_finished_dt") or last_run.get("_started_dt")
+    if ref_dt is not None and (now - ref_dt).total_seconds() > stale_hours * 3600.0:
+        return "warning"
+    return "ok"
+
+
+def compute_overall(states: list[str], timers_paused: bool) -> str:
+    """Return worst state across configured parts; 'not_configured' if none are configured."""
+    configured = [s for s in states if s != "not_configured"]
+    if not configured:
+        return "not_configured"
+    if "error" in configured:
+        return "error"
+    if "warning" in configured:
+        return "warning"
+    if "syncing" in configured:
+        return "syncing"
+    if timers_paused and "paused" in configured:
+        return "paused"
+    if "never" in configured:
+        return "warning"
+    return "ok"
+
+
+def collect_log_entries(
+    log_streams: list[tuple[str, list[dict[str, Any]]]]
+) -> list[dict[str, str]]:
+    """Merge, filter, redact, and keep up to MAX_LOG_ENTRIES recent relevant log entries."""
+    entries: list[tuple[dt.datetime, int, dict[str, str]]] = []
+    seq = 0
+    for tag, records in log_streams:
+        for rec in records:
+            if rec["level"] == "STATS" or rec["ts_dt"] is None:
+                continue
+            keep, norm_level = _is_relevant_log_line(
+                tag, rec["level"], rec["body"], rec["is_rclone"]
+            )
+            if not keep:
+                continue
+            redacted = redact_message(rec["body"], is_rclone=rec["is_rclone"])
+            if not redacted:
+                continue
+            seq += 1
+            entries.append(
+                (
+                    rec["ts_dt"],
+                    seq,
+                    {
+                        "ts": iso_utc(rec["ts_dt"]) or "",
+                        "level": norm_level,
+                        "message": f"[{tag}] {redacted}",
+                    },
+                )
+            )
+    entries.sort(key=lambda item: (item[0], item[1]))
+    deduped: list[dict[str, str]] = []
+    for _, _, item in entries:
+        if deduped and deduped[-1]["level"] == item["level"] and deduped[-1]["message"] == item["message"]:
+            deduped[-1] = item
+        else:
+            deduped.append(item)
+    return deduped[-MAX_LOG_ENTRIES:]
+
+
+def build_status(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Assemble the complete schema_version=1 status dictionary (read-only)."""
+    paths = load_paths(env)
+    now = utc_now(env)
+
+    sync_unit = paths["sync_unit"]
+    export_unit = paths["export_unit"]
+    backup_unit = paths["backup_unit"]
+
+    unit_names: list[str] = []
+    for base in (sync_unit, export_unit, backup_unit):
+        if base:
+            unit_names.extend([f"{base}.service", f"{base}.timer"])
+    units = fetch_systemd_units(unit_names)
+
+    sync_configured = unit_exists(units, sync_unit)
+    export_configured = unit_exists(units, export_unit)
+    backup_configured = unit_exists(units, backup_unit)
+
+    bisync_timer_active = (
+        sync_configured and units.get(f"{sync_unit}.timer", {}).get("ActiveState") == "active"
+    )
+    export_timer_active = (
+        export_configured and units.get(f"{export_unit}.timer", {}).get("ActiveState") == "active"
+    )
+    backup_timer_active = (
+        backup_configured and units.get(f"{backup_unit}.timer", {}).get("ActiveState") == "active"
+    )
+
+    configured_timer_states: list[bool] = []
+    if sync_configured and timer_exists(units, sync_unit):
+        configured_timer_states.append(bisync_timer_active)
+    if export_configured and timer_exists(units, export_unit):
+        configured_timer_states.append(export_timer_active)
+
+    paused = read_pause_state(paths["pause_file"], configured_timer_states, now)
+
+    log_streams: list[tuple[str, list[dict[str, Any]]]] = []
+
+    if sync_configured:
+        sync_records = _parse_log_files(paths["gdrive_log_dir"], paths["sync_log_prefix"])
+        sync_runs = _extract_runs(sync_records)
+        last_completed_sync_log = next((r for r in reversed(sync_runs) if r.get("result")), None)
+        sync_last_run = _choose_last_run(
+            systemd_last_run(units.get(f"{sync_unit}.service", {})), last_completed_sync_log
+        )
+        sync_counts, sync_warn = _summarise_sync_run(last_completed_sync_log)
+        if sync_last_run is not None and sync_last_run["result"] != "success":
+            sync_counts["errors"] = max(sync_counts["errors"], 1)
+        sync_state = compute_unit_state(
+            service_props=units.get(f"{sync_unit}.service", {}),
+            timer_active=bisync_timer_active,
+            last_run=sync_last_run,
+            has_warning=sync_warn,
+            errors=sync_counts["errors"],
+            is_paused=paused["is_paused"],
+            now=now,
+            stale_hours=paths["stale_hours"],
+        )
+        local_files, local_size_bytes = scan_dir_stats(paths["local_dir"])
+        sync_payload: dict[str, Any] = {
+            "state": sync_state,
+            "last_run": _strip_internal_run_keys(sync_last_run),
+            "next_run": iso_utc(
+                parse_timestamp(units.get(f"{sync_unit}.timer", {}).get("NextElapseUSecRealtime"))
+            )
+            if bisync_timer_active
+            else None,
+            "timer_active": bisync_timer_active,
+            "local_dir": str(paths["local_dir"]),
+            "local_size_bytes": local_size_bytes,
+            "local_files": local_files,
+            "last_counts": sync_counts,
+        }
+        log_streams.append(("sync", sync_records))
+    else:
+        sync_state = "not_configured"
+        sync_payload = {
+            "state": "not_configured",
+            "last_run": None,
+            "next_run": None,
+            "timer_active": False,
+            "local_dir": None,
+            "local_size_bytes": None,
+            "local_files": None,
+            "last_counts": {
+                "transferred": None,
+                "deleted": None,
+                "conflicts": None,
+                "errors": None,
+            },
+        }
+
+    if export_configured:
+        export_records = _parse_log_files(paths["export_log_dir"], paths["export_log_prefix"])
+        export_runs = _extract_runs(export_records)
+        last_completed_export_log = next((r for r in reversed(export_runs) if r.get("result")), None)
+        export_last_run = _choose_last_run(
+            systemd_last_run(units.get(f"{export_unit}.service", {})), last_completed_export_log
+        )
+        export_warn, export_err = _summarise_export_run(last_completed_export_log)
+        if export_last_run is not None and export_last_run["result"] != "success":
+            export_err = max(export_err, 1)
+        export_state = compute_unit_state(
+            service_props=units.get(f"{export_unit}.service", {}),
+            timer_active=export_timer_active,
+            last_run=export_last_run,
+            has_warning=export_warn,
+            errors=export_err,
+            is_paused=paused["is_paused"],
+            now=now,
+            stale_hours=paths["stale_hours"],
+        )
+        exported_files, export_size_bytes = scan_dir_stats(paths["export_dir"])
+        export_payload: dict[str, Any] = {
+            "state": export_state,
+            "last_run": _strip_internal_run_keys(export_last_run),
+            "next_run": iso_utc(
+                parse_timestamp(units.get(f"{export_unit}.timer", {}).get("NextElapseUSecRealtime"))
+            )
+            if export_timer_active
+            else None,
+            "timer_active": export_timer_active,
+            "export_dir": str(paths["export_dir"]),
+            "exported_files": exported_files or 0,
+            "export_size_bytes": export_size_bytes,
+        }
+        log_streams.append(("export", export_records))
+    else:
+        export_state = "not_configured"
+        export_payload = {
+            "state": "not_configured",
+            "last_run": None,
+            "next_run": None,
+            "timer_active": False,
+            "export_dir": None,
+            "exported_files": None,
+            "export_size_bytes": None,
+        }
+
+    if backup_configured:
+        backup_records = _parse_log_files(paths["backup_log_dir"], paths["backup_log_prefix"])
+        backup_runs = _extract_runs(backup_records)
+        last_completed_backup_log = next((r for r in reversed(backup_runs) if r.get("result")), None)
+        backup_last_run = _choose_last_run(
+            systemd_last_run(units.get(f"{backup_unit}.service", {})), last_completed_backup_log
+        )
+        backup_summary, backup_warn, backup_err = _summarise_backup_run(last_completed_backup_log)
+        if backup_last_run is not None and backup_last_run["result"] != "success":
+            backup_err = max(backup_err, 1)
+        backup_state = compute_unit_state(
+            service_props=units.get(f"{backup_unit}.service", {}),
+            timer_active=backup_timer_active,
+            last_run=backup_last_run,
+            has_warning=backup_warn,
+            errors=backup_err,
+            is_paused=False,
+            now=now,
+            stale_hours=paths["stale_hours"],
+        )
+        remote_size_bytes = read_remote_size_cache(paths["cache_dir"], now)
+        backup_payload: dict[str, Any] = {
+            "state": backup_state,
+            "last_run": _strip_internal_run_keys(backup_last_run),
+            "next_run": iso_utc(
+                parse_timestamp(units.get(f"{backup_unit}.timer", {}).get("NextElapseUSecRealtime"))
+            )
+            if backup_timer_active
+            else None,
+            "timer_active": backup_timer_active,
+            "last_log_summary": backup_summary,
+            "remote_size_bytes": remote_size_bytes,
+        }
+        log_streams.append(("backup", backup_records))
+    else:
+        backup_state = "not_configured"
+        backup_payload = {
+            "state": "not_configured",
+            "last_run": None,
+            "next_run": None,
+            "timer_active": False,
+            "last_log_summary": {
+                "postgres_dumps": None,
+                "ai_memory_archives": None,
+                "env_sent": None,
+                "env_failed": None,
+                "failed_stages": [],
+            },
+            "remote_size_bytes": None,
+        }
+
+    disk_target = paths["disk_mount"] or _existing_path_for_df(
+        ([paths["local_dir"]] if sync_configured else [])
+        + ([paths["export_dir"]] if export_configured else [])
+        + [paths["local_dir"], paths["home"], Path("/")]
+    )
+    disk = query_disk(disk_target)
+
+    overall = compute_overall([sync_state, export_state, backup_state], paused["is_paused"])
+    logs = collect_log_entries(log_streams)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": iso_utc(now),
+        "overall": overall,
+        "sync": sync_payload,
+        "export": export_payload,
+        "backup": backup_payload,
+        "disk": disk,
+        "paused": paused,
+        "log": logs,
+    }
+
+
+def _human_bytes(num: int | None) -> str:
+    if num is None:
+        return "N/D"
+    val = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{num} B"
+
+
+def _detect_human_lang(env: dict[str, str] | None = None) -> str:
+    e = os.environ if env is None else env
+    raw = (
+        e.get("GDRIVE_STATUS_LANG")
+        or e.get("ORBITAL_LANG")
+        or e.get("LANG")
+        or ""
+    ).strip().lower()
+    return "pt" if raw.startswith("pt") else "en"
+
+
+def format_human(status: dict[str, Any], env: dict[str, str] | None = None) -> str:
+    """Format status dictionary as a concise terminal summary (en by default, pt-BR if ORBITAL_LANG/LANG=pt*)."""
+    lang = _detect_human_lang(env)
+    pt = lang == "pt"
+    if pt:
+        lines = [
+            f"Google Drive & Backup — estado geral: {status['overall'].upper()} ({status['generated_at']})"
+        ]
+    else:
+        lines = [
+            f"Google Drive & Backup — overall status: {status['overall'].upper()} ({status['generated_at']})"
+        ]
+
+    if status["overall"] == "not_configured":
+        if pt:
+            lines.append("  Nenhuma unit systemd configurada (sync, export ou backup).")
+            lines.append("  Configure ~/.config/gdrive-status.conf ou consulte docs/setup.md.")
+        else:
+            lines.append("  No systemd user units configured (sync, export, or backup).")
+            lines.append("  Configure ~/.config/gdrive-status.conf or see docs/setup.md.")
+        return "\n".join(lines)
+
+    if status["paused"]["is_paused"]:
+        if pt:
+            lines.append(
+                f"  Pausa ativa desde {status['paused']['since']} até {status['paused']['resume_at']}"
+            )
+        else:
+            lines.append(
+                f"  Paused since {status['paused']['since']} until {status['paused']['resume_at']}"
+            )
+
+    for label, key in (("Sync", "sync"), ("Export (Docs)", "export"), ("Backup", "backup")):
+        part = status[key]
+        if part["state"] == "not_configured":
+            continue
+        lr = part["last_run"]
+        if pt:
+            lr_txt = (
+                f"{lr['result']} (código {lr['exit_code']}, {lr['duration_s']}s em {lr['finished_at'] or lr['started_at']})"
+                if lr
+                else "nunca executou"
+            )
+            nxt = part["next_run"] or "inativo"
+            lines.append(f"  {label}: [{part['state']}] último={lr_txt} | próximo={nxt}")
+        else:
+            lr_txt = (
+                f"{lr['result']} (exit {lr['exit_code']}, {lr['duration_s']}s at {lr['finished_at'] or lr['started_at']})"
+                if lr
+                else "never ran"
+            )
+            nxt = part["next_run"] or "inactive"
+            lines.append(f"  {label}: [{part['state']}] last={lr_txt} | next={nxt}")
+
+    s = status["sync"]
+    if s["state"] != "not_configured":
+        if pt:
+            lines.append(
+                f"  Pasta local: {s['local_dir']} ({s['local_files']} arquivos, {_human_bytes(s['local_size_bytes'])})"
+            )
+        else:
+            lines.append(
+                f"  Local folder:  {s['local_dir']} ({s['local_files']} files, {_human_bytes(s['local_size_bytes'])})"
+            )
+    ex = status["export"]
+    if ex["state"] != "not_configured":
+        if pt:
+            lines.append(
+                f"  Exportados:  {ex['export_dir']} ({ex['exported_files']} arquivos, {_human_bytes(ex['export_size_bytes'])})"
+            )
+        else:
+            lines.append(
+                f"  Exported Docs: {ex['export_dir']} ({ex['exported_files']} files, {_human_bytes(ex['export_size_bytes'])})"
+            )
+
+    dk = status["disk"]
+    if pt:
+        lines.append(
+            f"  Disco ({dk['mount']}): {_human_bytes(dk['free_bytes'])} livres de {_human_bytes(dk['total_bytes'])} ({dk['used_percent']}% usado)"
+        )
+    else:
+        lines.append(
+            f"  Disk ({dk['mount']}): {_human_bytes(dk['free_bytes'])} free of {_human_bytes(dk['total_bytes'])} ({dk['used_percent']}% used)"
+        )
+
+    if status["log"]:
+        lines.append("  Últimos eventos (redigidos):" if pt else "  Recent events (redacted):")
+        for entry in status["log"][-5:]:
+            lines.append(f"    {entry['ts']} [{entry['level']}] {entry['message']}")
+    return "\n".join(lines)
+
+
+def format_human_ptbr(status: dict[str, Any]) -> str:
+    """Backwards-compatible alias for Portuguese human-readable summary."""
+    return format_human(status, {"GDRIVE_STATUS_LANG": "pt"})
+
+
+@contextlib.contextmanager
+def _state_lock(lock_path: Path):
+    """Exclusive flock protecting pause/resume state transitions."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _shared_run_lock_held(lock_path: Path) -> bool:
+    """Return True if the shared backup-offsite/gdrive-bisync/gdrive-export flock is held."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def parse_duration(spec: str) -> int:
+    """Parse a positive duration string (e.g. 24h, 7d, 30m, 60s) within 1s..7d."""
+    m = re.fullmatch(r"(\d+)([smhd])", spec.strip().lower())
+    if not m:
+        raise ValueError(
+            f"invalid duration '{spec}': expected <N>s|m|h|d (e.g. 24h, 7d; max 7d)"
+        )
+    amount = int(m.group(1))
+    unit = m.group(2)
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    seconds = amount * mult
+    if seconds <= 0:
+        raise ValueError("duration must be positive")
+    if seconds > MAX_PAUSE_SECONDS:
+        raise ValueError(f"duration '{spec}' exceeds maximum allowed pause of 7d")
+    return seconds
+
+
+def _systemd_run_bin() -> list[str]:
+    override = os.environ.get("GDRIVE_STATUS_SYSTEMD_RUN", "").strip()
+    return override.split() if override else ["systemd-run", "--user"]
+
+
+def action_sync_now(with_export: bool, env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    """Trigger the configured sync service now (allowed even while paused), respecting shared flock."""
+    paths = load_paths(env)
+    now = utc_now(env)
+    sync_unit = paths["sync_unit"]
+    export_unit = paths["export_unit"]
+
+    unit_names: list[str] = []
+    if sync_unit:
+        unit_names.extend([f"{sync_unit}.service", f"{sync_unit}.timer"])
+    if export_unit:
+        unit_names.extend([f"{export_unit}.service", f"{export_unit}.timer"])
+    units = fetch_systemd_units(unit_names)
+
+    sync_configured = unit_exists(units, sync_unit)
+    export_configured = unit_exists(units, export_unit)
+    if not sync_configured:
+        return 1, {"started": False, "reason": "sync unit is not configured"}
+    if with_export and not export_configured:
+        return 1, {"started": False, "reason": "export unit is not configured"}
+
+    sync_svc = f"{sync_unit}.service"
+    export_svc = f"{export_unit}.service"
+
+    configured_timer_states: list[bool] = []
+    if timer_exists(units, sync_unit):
+        configured_timer_states.append(units.get(f"{sync_unit}.timer", {}).get("ActiveState") == "active")
+    if export_configured and timer_exists(units, export_unit):
+        configured_timer_states.append(units.get(f"{export_unit}.timer", {}).get("ActiveState") == "active")
+    paused = read_pause_state(paths["pause_file"], configured_timer_states, now)
+
+    if units.get(sync_svc, {}).get("ActiveState") in {"active", "activating", "reloading"}:
+        return 0, {
+            "started": False,
+            "reason": f"{sync_svc} is already active",
+        }
+
+    if _shared_run_lock_held(paths["lock_file"]):
+        return 0, {
+            "started": False,
+            "reason": "shared lock is held by another sync/export/backup run (exit 75)",
+            "exit_code": 75,
+        }
+
+    proc = systemctl_cmd(["start", "--no-block", sync_svc], check=False)
+    if proc.returncode == 75:
+        return 0, {
+            "started": False,
+            "reason": "shared lock is held (exit 75)",
+            "exit_code": 75,
+        }
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "systemctl start failed").strip()
+        return 1, {"started": False, "reason": err}
+
+    triggered = [sync_svc]
+    if with_export:
+        # Stop any leftover followup unit first so re-running is idempotent
+        systemctl_cmd(["stop", f"{EXPORT_FOLLOWUP_UNIT}.service"], check=False)
+        systemctl_cmd(["reset-failed", f"{EXPORT_FOLLOWUP_UNIT}.service"], check=False)
+        sc_bin = os.environ.get("GDRIVE_STATUS_SYSTEMCTL", "").strip() or "systemctl --user"
+        followup_script = (
+            f"while {sc_bin} is-active --quiet {sync_svc}; do sleep 2; done; "
+            f"exec {sc_bin} start --no-block {export_svc}"
+        )
+        sr_proc = subprocess.run(
+            [
+                *_systemd_run_bin(),
+                "--collect",
+                "--no-block",
+                f"--unit={EXPORT_FOLLOWUP_UNIT}",
+                f"--description=Run {export_svc} after {sync_svc}",
+                "/bin/bash",
+                "-c",
+                followup_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if sr_proc.returncode != 0:
+            err = (sr_proc.stderr or sr_proc.stdout or "systemd-run failed").strip()
+            return 1, {
+                "started": True,
+                "units": triggered,
+                "reason": f"{sync_svc} started, but failed to schedule {export_svc}: {err}",
+            }
+        triggered.append(export_svc)
+
+    reason = (
+        "triggered manual sync while paused"
+        if paused["is_paused"]
+        else "triggered sync"
+    )
+    return 0, {
+        "started": True,
+        "units": triggered,
+        "paused": paused["is_paused"],
+        "reason": reason,
+    }
+
+
+def _configured_sync_export_timers(paths: dict[str, Any]) -> list[str]:
+    """Return existing sync/export .timer unit names (never touching backup timer)."""
+    candidates: list[str] = []
+    for base in (paths["sync_unit"], paths["export_unit"]):
+        if base:
+            candidates.append(f"{base}.timer")
+    if not candidates:
+        return []
+    units = fetch_systemd_units(candidates)
+    return [t for t in candidates if units.get(t, {}).get("LoadState", "not-found") not in ("", "not-found")]
+
+
+def action_pause(duration_spec: str, env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    """Pause configured sync/export timers (never backup) until resume_at."""
+    seconds = parse_duration(duration_spec)
+    paths = load_paths(env)
+    timers = _configured_sync_export_timers(paths)
+    if not timers:
+        return 1, {"paused": False, "reason": "no sync or export timer is configured"}
+    now = utc_now(env)
+    resume_dt = now + dt.timedelta(seconds=seconds)
+    self_path = str(Path(__file__).resolve())
+
+    with _state_lock(paths["pause_file"].with_suffix(".lock")):
+        proc = systemctl_cmd(["stop", *timers], check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "systemctl stop failed").strip()
+            return 1, {"paused": False, "reason": err}
+
+        # Clear any prior transient auto-resume timer before creating a fresh one
+        systemctl_cmd(["stop", f"{AUTO_RESUME_UNIT}.timer"], check=False)
+        systemctl_cmd(["reset-failed", f"{AUTO_RESUME_UNIT}.timer", f"{AUTO_RESUME_UNIT}.service"], check=False)
+
+        sr_proc = subprocess.run(
+            [
+                *_systemd_run_bin(),
+                "--collect",
+                f"--on-active={seconds}s",
+                f"--unit={AUTO_RESUME_UNIT}",
+                "--description=Auto-resume Google Drive sync timers",
+                self_path,
+                "--resume",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if sr_proc.returncode != 0:
+            err = (sr_proc.stderr or sr_proc.stdout or "systemd-run failed").strip()
+            return 1, {"paused": False, "reason": f"failed to schedule auto-resume: {err}"}
+
+        payload = {
+            "since": iso_utc(now),
+            "resume_at": iso_utc(resume_dt),
+            "duration_seconds": seconds,
+            "unit": AUTO_RESUME_UNIT,
+        }
+        paths["pause_file"].parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".paused.", suffix=".tmp", dir=str(paths["pause_file"].parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, paths["pause_file"])
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+
+    return 0, {
+        "paused": True,
+        "since": payload["since"],
+        "resume_at": payload["resume_at"],
+        "duration_seconds": seconds,
+        "timers": timers,
+    }
+
+
+def action_resume(env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    """Resume configured sync/export timers, clear pause file, and cancel transient timer."""
+    paths = load_paths(env)
+    timers = _configured_sync_export_timers(paths)
+    if not timers:
+        return 1, {"resumed": False, "reason": "no sync or export timer is configured"}
+    with _state_lock(paths["pause_file"].with_suffix(".lock")):
+        proc = systemctl_cmd(["start", *timers], check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "systemctl start failed").strip()
+            return 1, {"resumed": False, "reason": err}
+
+        was_paused = paths["pause_file"].exists()
+        with contextlib.suppress(FileNotFoundError):
+            paths["pause_file"].unlink()
+
+        # Stop only the .timer (never .service) so auto-resume invoking --resume does not SIGTERM itself
+        systemctl_cmd(["stop", f"{AUTO_RESUME_UNIT}.timer"], check=False)
+
+    return 0, {
+        "resumed": True,
+        "was_paused": was_paused,
+        "timers": timers,
+    }
+
+
+def action_refresh_cache(env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    """Explicitly populate ~/.cache/gdrive-status/remote_size.json via rclone size (never called by --json)."""
+    paths = load_paths(env)
+    remote = paths["backup_remote"]
+    if not remote:
+        return 1, {"refreshed": False, "reason": "BACKUP_OFFSITE_REMOTE is not configured"}
+    if not shutil.which("rclone"):
+        return 1, {"refreshed": False, "reason": "rclone is not installed"}
+
+    proc = subprocess.run(
+        ["nice", "-n", "19", "ionice", "-c3", "rclone", "size", "--json", remote],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "rclone size failed").strip()
+        return 1, {"refreshed": False, "reason": redact_message(err)}
+    try:
+        info = json.loads(proc.stdout)
+        size_bytes = int(info["bytes"])
+    except (ValueError, KeyError, TypeError) as exc:
+        return 1, {"refreshed": False, "reason": f"unexpected rclone size output: {exc}"}
+
+    now = utc_now(env)
+    paths["cache_dir"].mkdir(parents=True, exist_ok=True)
+    cache_file = paths["cache_dir"] / "remote_size.json"
+    payload = {"checked_at": iso_utc(now), "size_bytes": size_bytes}
+    fd, tmp_name = tempfile.mkstemp(prefix=".remote_size.", suffix=".tmp", dir=str(paths["cache_dir"]))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, cache_file)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return 0, {"refreshed": True, "checked_at": payload["checked_at"], "remote_size_bytes": size_bytes}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gdrive-status",
+        description="Status and control CLI for Google Drive bisync, export, and backup-offsite.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--json", action="store_true", help="Output schema_version=1 JSON status")
+    mode.add_argument("--sync-now", action="store_true", help="Trigger manual sync now")
+    mode.add_argument("--pause", action="store_true", help="Pause sync and export timers")
+    mode.add_argument("--resume", action="store_true", help="Resume sync and export timers")
+    mode.add_argument(
+        "--refresh-cache",
+        action="store_true",
+        help="Explicitly refresh cached remote_size_bytes via rclone size",
+    )
+    parser.add_argument(
+        "--with-export",
+        action="store_true",
+        help="With --sync-now, also trigger gdrive-export.service afterwards",
+    )
+    parser.add_argument(
+        "--for",
+        dest="pause_for",
+        default=None,
+        metavar="DURATION",
+        help=f"Pause duration for --pause (default {DEFAULT_PAUSE_DURATION}, max 7d)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.with_export and not args.sync_now:
+        parser.error("--with-export requires --sync-now")
+    if args.pause_for is not None and not args.pause:
+        parser.error("--for requires --pause")
+
+    try:
+        if args.sync_now:
+            rc, out = action_sync_now(with_export=args.with_export)
+            print(json.dumps(out, ensure_ascii=False))
+            return rc
+        if args.pause:
+            duration = args.pause_for if args.pause_for is not None else DEFAULT_PAUSE_DURATION
+            try:
+                rc, out = action_pause(duration)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(out, ensure_ascii=False))
+            return rc
+        if args.resume:
+            rc, out = action_resume()
+            print(json.dumps(out, ensure_ascii=False))
+            return rc
+        if args.refresh_cache:
+            rc, out = action_refresh_cache()
+            print(json.dumps(out, ensure_ascii=False))
+            return rc
+
+        status = build_status()
+        if args.json:
+            print(json.dumps(status, ensure_ascii=False, indent=2))
+        else:
+            print(format_human(status))
+        return 0
+    except StatusCommandError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

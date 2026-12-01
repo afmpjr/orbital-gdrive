@@ -1,0 +1,43 @@
+# Configuration for gdrive-status (~/.config/gdrive-status.conf, chmod 600).
+# Plain KEY=VALUE format (never executed as arbitrary shell; $HOME and ${VAR:-default} are expanded).
+# Environment variables with the same names always take precedence over this file.
+
+# Systemd user unit base names (omit .service/.timer).
+# Any section whose unit does not exist in `systemctl --user` (or is set to "")
+# is reported as state="not_configured" and hidden in the orbital.gdrive panel.
+SYNC_UNIT="gdrive-bisync"
+EXPORT_UNIT="gdrive-export"
+BACKUP_UNIT=""
+
+# Local directories shown in Space & Folders and scanned for file counts/size.
+LOCAL_DIR="$HOME/GoogleDrive"
+EXPORT_DIR="$HOME/GoogleDrive-Export"
+
+# Filesystem mount point to report in disk usage.
+# Leave empty to automatically detect the filesystem containing LOCAL_DIR.
+DISK_MOUNT=""
+
+# Log directories and daily log file prefixes (<prefix>-YYYY-MM-DD.log or <prefix>.log).
+GDRIVE_LOG_DIR="$HOME/.local/state/gdrive-bisync"
+# EXPORT_LOG_DIR="$HOME/.local/state/gdrive-bisync"
+# BACKUP_LOG_DIR="$HOME/.local/state/backup-offsite"
+# SYNC_LOG_PREFIX="gdrive-bisync"
+# EXPORT_LOG_PREFIX="gdrive-export"
+# BACKUP_LOG_PREFIX="backup-offsite"
+
+# Shared lock file (prevents concurrent sync/export/backup runs; exit 75 when busy).
+LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/gdrive-status.lock"
+
+# Pause metadata and remote size cache directories.
+PAUSE_FILE="$HOME/.local/state/gdrive-bisync/paused.json"
+CACHE_DIR="$HOME/.cache/gdrive-status"
+
+# Mark a section as warning if its last successful run is older than this many hours.
+STALE_HOURS=36
+
+# Optional: rclone remote queried ONLY when running `gdrive-status --refresh-cache`.
+# BACKUP_OFFSITE_REMOTE="gdrive-crypt:"
+
+# Optional: paths to legacy/auxiliary config files if you use separate bisync/backup configs.
+# GDRIVE_BISYNC_CONF="$HOME/.config/gdrive-bisync.conf"
+# BACKUP_OFFSITE_CONF="$HOME/.config/backup-offsite.conf"

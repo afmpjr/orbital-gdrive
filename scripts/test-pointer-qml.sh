@@ -5,7 +5,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SHELL_SRC="${OMARCHY_SHELL_DIR:-/usr/share/omarchy/shell}"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/gdrive-pointer-test.XXXXXX")"
+BASE_TMP="${TEST_TMPDIR:-${TMPDIR:-/tmp}}"
+mkdir -p "$BASE_TMP"
+WORK="$(mktemp -d "$BASE_TMP/gdrive-pointer-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 for d in Commons Ui services; do
@@ -40,40 +42,41 @@ logs = [{"ts": "2026-12-01T08:00:00Z", "level": "INFO", "message": f"redacted li
 if mode == "emptylog":
     logs = []
     mode = "ok"
+overall_val = "ok" if mode == "partial" else mode
 payload = {
     "schema_version": 1,
     "generated_at": "2026-12-01T10:00:00Z",
-    "overall": mode,
+    "overall": overall_val,
     "sync": {
-        "state": mode if mode != "paused" else "paused",
-        "last_run": {"started_at": "2026-12-01T04:30:00Z", "finished_at": "2026-12-01T04:31:15Z", "duration_s": 75, "result": "success", "exit_code": 0},
-        "next_run": "2026-12-02T04:30:00Z",
-        "timer_active": mode != "paused",
-        "local_dir": "/tmp/stub-drive-dir",
-        "local_size_bytes": 5591836897,
-        "local_files": 2014,
+        "state": "not_configured" if mode == "not_configured" else ("ok" if mode == "partial" else (mode if mode != "paused" else "paused")),
+        "last_run": None if mode == "not_configured" else {"started_at": "2026-12-01T04:30:00Z", "finished_at": "2026-12-01T04:31:15Z", "duration_s": 75, "result": "success", "exit_code": 0},
+        "next_run": None if mode == "not_configured" else "2026-12-02T04:30:00Z",
+        "timer_active": mode not in ("paused", "not_configured"),
+        "local_dir": None if mode == "not_configured" else "/tmp/stub-drive-dir",
+        "local_size_bytes": None if mode == "not_configured" else 5591836897,
+        "local_files": None if mode == "not_configured" else 2014,
         "last_counts": {"transferred": 1, "deleted": 0, "conflicts": 0, "errors": 0},
     },
     "export": {
-        "state": "ok",
-        "last_run": {"started_at": "2026-12-01T05:00:00Z", "finished_at": "2026-12-01T05:00:22Z", "duration_s": 22, "result": "success", "exit_code": 0},
-        "next_run": "2026-12-02T05:00:00Z",
-        "timer_active": mode != "paused",
-        "export_dir": "/tmp/stub-export-dir",
-        "exported_files": 718,
-        "export_size_bytes": 141076635,
+        "state": "not_configured" if mode in ("partial", "not_configured") else "ok",
+        "last_run": None if mode in ("partial", "not_configured") else {"started_at": "2026-12-01T05:00:00Z", "finished_at": "2026-12-01T05:00:22Z", "duration_s": 22, "result": "success", "exit_code": 0},
+        "next_run": None if mode in ("partial", "not_configured") else "2026-12-02T05:00:00Z",
+        "timer_active": mode not in ("paused", "partial", "not_configured"),
+        "export_dir": None if mode in ("partial", "not_configured") else "/tmp/stub-export-dir",
+        "exported_files": None if mode in ("partial", "not_configured") else 718,
+        "export_size_bytes": None if mode in ("partial", "not_configured") else 141076635,
     },
     "backup": {
-        "state": "ok",
-        "last_run": {"started_at": "2026-12-01T03:00:00Z", "finished_at": "2026-12-01T03:02:10Z", "duration_s": 130, "result": "success", "exit_code": 0},
-        "next_run": "2026-12-02T03:00:00Z",
-        "timer_active": True,
+        "state": "not_configured" if mode in ("partial", "not_configured") else "ok",
+        "last_run": None if mode in ("partial", "not_configured") else {"started_at": "2026-12-01T03:00:00Z", "finished_at": "2026-12-01T03:02:10Z", "duration_s": 130, "result": "success", "exit_code": 0},
+        "next_run": None if mode in ("partial", "not_configured") else "2026-12-02T03:00:00Z",
+        "timer_active": mode not in ("partial", "not_configured"),
         "last_log_summary": {"postgres_dumps": 3, "ai_memory_archives": 1, "env_sent": 25, "env_failed": 0, "failed_stages": []},
         "remote_size_bytes": None,
     },
     "disk": {"mount": "/tmp", "total_bytes": 678081269760, "free_bytes": 389947879424, "used_percent": 42.4},
     "paused": {"is_paused": mode == "paused", "since": "2026-12-01T09:00:00Z" if mode == "paused" else None, "resume_at": "2026-12-02T09:00:00Z" if mode == "paused" else None},
-    "log": logs,
+    "log": [] if mode == "not_configured" else logs,
 }
 print(json.dumps(payload))
 PY
@@ -184,6 +187,7 @@ ShellRoot {
       onRefreshRequested: bw.refresh()
       onActionRequested: function(name, dur) { bw.runAction(name, dur) }
       onOpenFolderRequested: function(dirPath) { bw.openFolder(dirPath) }
+      onOpenDocRequested: function(docPath) { bw.openDoc(docPath) }
     }
 
     TestCase {
@@ -330,7 +334,43 @@ ShellRoot {
         check(syncBtn.disabled === true, "Sync now disabled while already syncing")
         check(bw.barVisible === true, "bar icon visible while syncing")
 
-        // 10. Command failure -> unavailable state without crashing
+        // 10. Partial configuration hides not_configured sections cleanly
+        setStubMode("partial")
+        bw.refresh()
+        for (var w9b = 0; w9b < 40; w9b++) {
+          wait(40)
+          if (!bw.refreshing && bw.overall === "ok" && !content.exportConfigured) break
+        }
+        var syncSec = findByObjectName(content, "syncSection")
+        var exportSec = findByObjectName(content, "exportSection")
+        var backupSec = findByObjectName(content, "backupSection")
+        var exportCard = findByObjectName(content, "exportDirCard")
+        var notConfBox = findByObjectName(content, "notConfiguredBox")
+        var footerCol = findByObjectName(content, "footerColumn")
+        check(!!syncSec && syncSec.visible === true, "syncSection visible in partial mode")
+        check(!!exportSec && exportSec.visible === false, "exportSection hidden when not_configured")
+        check(!!backupSec && backupSec.visible === false, "backupSection hidden when not_configured")
+        check(!!exportCard && exportCard.visible === false, "exportDirCard hidden when export is not_configured")
+        check(!!notConfBox && notConfBox.visible === false, "notConfiguredBox hidden when sync is configured")
+        check(!!footerCol && footerCol.visible === true, "footerColumn visible when sync is configured")
+
+        // 11. All sections not_configured -> empty state card + setup guide button
+        setStubMode("not_configured")
+        bw.refresh()
+        for (var w9c = 0; w9c < 40; w9c++) {
+          wait(40)
+          if (!bw.refreshing && bw.overall === "not_configured") break
+        }
+        check(bw.barVisible === false, "bar icon hidden when not_configured")
+        check(!!notConfBox && notConfBox.visible === true, "notConfiguredBox visible when nothing configured")
+        check(syncSec.visible === false && exportSec.visible === false && backupSec.visible === false, "all sections hidden when not_configured")
+        check(footerCol.visible === false, "footer hidden when nothing configured")
+        var openGuideBtn = findByObjectName(content, "openSetupGuideButton")
+        check(!!openGuideBtn && openGuideBtn.visible === true, "openSetupGuideButton visible")
+        mouseClick(openGuideBtn, openGuideBtn.width / 2, openGuideBtn.height / 2)
+        wait(60)
+
+        // 12. Command failure -> unavailable state without crashing
         setStubMode("fail")
         bw.refresh()
         for (var w10 = 0; w10 < 40; w10++) {
@@ -374,5 +414,6 @@ grep -q "^gdrive-status --resume$" "$CALL_LOG" || { echo "FAIL: missing --resume
 grep -q "^gdrive-status --sync-now$" "$CALL_LOG" || { echo "FAIL: missing --sync-now call" >&2; cat "$CALL_LOG" >&2; exit 1; }
 grep -q "^xdg-open /tmp/stub-drive-dir$" "$CALL_LOG" || { echo "FAIL: missing xdg-open local_dir call" >&2; cat "$CALL_LOG" >&2; exit 1; }
 grep -q "^xdg-open /tmp/stub-export-dir$" "$CALL_LOG" || { echo "FAIL: missing xdg-open export_dir call" >&2; cat "$CALL_LOG" >&2; exit 1; }
+grep -q "^xdg-open .*docs/setup\.md$" "$CALL_LOG" || { echo "FAIL: missing xdg-open docs/setup.md call" >&2; cat "$CALL_LOG" >&2; exit 1; }
 
 echo "gdrive-pointer-qml-test: ok"

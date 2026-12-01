@@ -28,7 +28,7 @@ test("QML files are self-contained, use Commons.Color, avoid shellConfig, and ca
     assert.doesNotMatch(src, /import "\.\.\//, file + " must not import outside plugin dir");
     assert.doesNotMatch(src, /shellConfig/, file + " must not depend on shell.shellConfig");
     assert.doesNotMatch(src, /(^|[^.\w])Color\.(foreground|popups|accent|background|text)/m, file + " must use Commons.Color");
-    assert.doesNotMatch(src, /\/home\/afmpjr|\/mnt\/btrfs|\/mnt\/dados/, file + " must not hardcode personal paths");
+    assert.doesNotMatch(src, /\/home\/[a-z0-9._-]+|\/mnt\/(?!storage\b)[a-z0-9._-]+/, file + " must not hardcode personal paths");
   }
 
   const panelSrc = fs.readFileSync(path.join(root, "PanelContent.qml"), "utf8");

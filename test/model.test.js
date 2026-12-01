@@ -91,13 +91,14 @@ function samplePayload(overrides) {
 
 test("shouldShowBarWidget mirrors Doctor visibility rules without startup flash", () => {
   // Never flash before first read when showOnlyOnAnomaly is enabled
-  for (const st of ["ok", "never", "syncing", "warning", "error", "paused", "unavailable"]) {
+  for (const st of ["ok", "never", "not_configured", "syncing", "warning", "error", "paused", "unavailable"]) {
     assert.equal(Model.shouldShowBarWidget(st, true, false), false, st);
   }
 
-  // Clean bar for ok and never
+  // Clean bar for ok, never, and not_configured
   assert.equal(Model.shouldShowBarWidget("ok", true, true), false);
   assert.equal(Model.shouldShowBarWidget("never", true, true), false);
+  assert.equal(Model.shouldShowBarWidget("not_configured", true, true), false);
 
   // Rises to bar on syncing, warning, error, paused, unavailable
   for (const st of ["syncing", "warning", "error", "paused", "unavailable"]) {
@@ -108,6 +109,7 @@ test("shouldShowBarWidget mirrors Doctor visibility rules without startup flash"
   assert.equal(Model.shouldShowBarWidget("ok", false, false), true);
   assert.equal(Model.shouldShowBarWidget("ok", false, true), true);
   assert.equal(Model.shouldShowBarWidget("never", false, true), true);
+  assert.equal(Model.shouldShowBarWidget("not_configured", false, true), true);
 });
 
 test("distinct SVG icons and labels exist for every macro state", () => {
@@ -277,4 +279,36 @@ test("WCAG palette derivation stays readable on both dark and light backgrounds"
   assert.ok(Model.worstCaseContrast(lightPal.successText, lightCard) >= 4.5);
   assert.ok(Model.worstCaseContrast(lightPal.urgentText, lightCard) >= 4.5);
   assert.ok(Model.worstCaseContrast(lightPal.accentText, lightCard) >= 4.5);
+});
+
+test("optional not_configured sections are ignored by overall and hidden cleanly", () => {
+  const partial = Model.parseStatus(JSON.stringify({
+    schema_version: 1,
+    sync: { state: "ok", local_dir: "/data/drive" },
+    export: { state: "not_configured" },
+    backup: { state: "not_configured" }
+  }));
+  assert.equal(partial.valid, true);
+  assert.equal(partial.status.overall, "ok");
+  assert.equal(Model.isSectionConfigured(partial.status.sync), true);
+  assert.equal(Model.isSectionConfigured(partial.status.export), false);
+  assert.equal(Model.isSectionConfigured(partial.status.backup), false);
+  assert.equal(Model.hasAnyConfiguredSection(partial.status), true);
+
+  const none = Model.parseStatus(JSON.stringify({
+    schema_version: 1,
+    sync: { state: "not_configured" },
+    export: { state: "not_configured" },
+    backup: { state: "not_configured" }
+  }));
+  assert.equal(none.valid, true);
+  assert.equal(none.status.overall, "not_configured");
+  assert.equal(Model.hasAnyConfiguredSection(none.status), false);
+
+  assert.equal(Model.badgeTextForStatus("not_configured", "en"), "NOT CONFIGURED");
+  assert.equal(Model.badgeTextForStatus("not_configured", "pt"), "NÃO CONFIGURADO");
+  assert.equal(Model.unitStateLabel("not_configured", "en"), "Not configured");
+  assert.equal(Model.unitStateLabel("not_configured", "pt"), "Não configurado");
+  assert.equal(Model.tooltipFor(none.status, "not_configured", "en"), "Google Drive: Not configured");
+  assert.equal(Model.tooltipFor(none.status, "not_configured", "pt"), "Google Drive: Não configurado");
 });

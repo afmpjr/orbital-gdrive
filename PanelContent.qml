@@ -30,6 +30,7 @@ Item {
   signal refreshRequested()
   signal actionRequested(string actionName, string pauseDuration)
   signal openFolderRequested(string dirPath)
+  signal openDocRequested(string docPath)
   signal closeRequested()
 
   readonly property bool isActing: actionRunningName !== ""
@@ -39,6 +40,11 @@ Item {
   readonly property var backupInfo: (statusValid && statusData && statusData.backup) ? statusData.backup : ({})
   readonly property var diskInfo: (statusValid && statusData && statusData.disk) ? statusData.disk : ({})
   readonly property var pausedInfo: (statusValid && statusData && statusData.paused) ? statusData.paused : ({})
+  readonly property bool syncConfigured: root.statusValid && Model.isSectionConfigured(root.syncInfo)
+  readonly property bool exportConfigured: root.statusValid && Model.isSectionConfigured(root.exportInfo)
+  readonly property bool backupConfigured: root.statusValid && Model.isSectionConfigured(root.backupInfo)
+  readonly property bool anyConfigured: syncConfigured || exportConfigured || backupConfigured
+  readonly property string setupDocPath: Qt.resolvedUrl("docs/setup.md").toString().replace(/^file:\/\//, "")
   readonly property var cappedLogEntries: Model.normalizeLog(
     (statusValid && statusData && Array.isArray(statusData.log)) ? statusData.log : [],
     Model.MAX_LOG_LINES
@@ -56,8 +62,8 @@ Item {
 
   readonly property real naturalHeight: headerColumn.implicitHeight
     + sectionsColumn.implicitHeight
-    + footerColumn.implicitHeight
-    + tokens.sp2 * 2
+    + (footerColumn.visible ? footerColumn.implicitHeight + tokens.sp2 : 0)
+    + tokens.sp2
     + tokens.padding * 2
 
   Component.onCompleted: Model.setI18n(I18n)
@@ -522,9 +528,15 @@ Item {
             }
             return I18n.t("Paused until %s", [resumeStr], root.locale)
           }
+          if (!root.anyConfigured) {
+            return I18n.t("No systemd units configured", null, root.locale)
+          }
           var genTs = root.statusData.generated_at || root.lastReadMs
           var rel = Model.relativeTime(genTs, root.panelNow, root.locale)
-          var timerTxt = root.syncInfo.timer_active
+          var anyTimerActive = (root.syncConfigured && root.syncInfo.timer_active)
+            || (root.exportConfigured && root.exportInfo.timer_active)
+            || (root.backupConfigured && root.backupInfo.timer_active)
+          var timerTxt = anyTimerActive
             ? I18n.t("Timer active", null, root.locale)
             : I18n.t("Timer inactive", null, root.locale)
           return I18n.t("Updated %s · %s", [rel, timerTxt], root.locale)
@@ -588,8 +600,8 @@ Item {
       anchors.right: parent.right
       anchors.top: headerColumn.bottom
       anchors.topMargin: root.tokens.sp2
-      anchors.bottom: footerColumn.top
-      anchors.bottomMargin: root.tokens.sp2
+      anchors.bottom: footerColumn.visible ? footerColumn.top : parent.bottom
+      anchors.bottomMargin: footerColumn.visible ? root.tokens.sp2 : 0
       clip: true
       contentWidth: width
       contentHeight: sectionsColumn.implicitHeight
@@ -645,11 +657,76 @@ Item {
           }
         }
 
+        // Not-configured empty-state card
+        Rectangle {
+          id: notConfiguredBox
+          objectName: "notConfiguredBox"
+          visible: root.statusValid && !root.anyConfigured
+          width: parent.width
+          height: notConfCol.implicitHeight + root.tokens.sp3 * 2
+          radius: root.tokens.rowRadius
+          color: root.tokens.raised
+          border.color: root.tokens.outline
+          border.width: 1
+
+          Column {
+            id: notConfCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: root.tokens.sp3
+            spacing: root.tokens.sp2
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: I18n.t("Nothing configured yet", null, root.locale)
+              color: root.tokens.text
+              font.family: root.tokens.fontFamily
+              font.pixelSize: root.tokens.fontName
+              font.bold: true
+              wrapMode: Text.WordWrap
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: I18n.t("No sync, export, or backup systemd user units were found. Configure ~/.config/gdrive-status.conf or follow the setup guide to get started.", null, root.locale)
+              color: root.tokens.textSecondary
+              font.family: root.tokens.fontFamily
+              font.pixelSize: root.tokens.fontBody
+              wrapMode: Text.WordWrap
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: "~/.config/gdrive-status.conf · docs/setup.md"
+              color: root.tokens.textSecondary
+              font.family: "JetBrainsMono Nerd Font, monospace"
+              font.pixelSize: root.tokens.fontLabel
+              elide: Text.ElideMiddle
+            }
+
+            ActionButton {
+              id: openSetupGuideBtn
+              objectName: "openSetupGuideButton"
+              width: Math.min(parent.width, Math.max(Style.space(180), implicitWidth + root.tokens.sp3))
+              primary: true
+              iconName: "document-export-symbolic"
+              label: I18n.t("Open setup guide", null, root.locale)
+              onActivated: root.openDocRequested(root.setupDocPath)
+            }
+          }
+        }
+
         // ---------------------------------------------------------
         // 1. Drive Sync (bisync)
         // ---------------------------------------------------------
         SectionBox {
-          visible: root.statusValid
+          id: syncSection
+          objectName: "syncSection"
+          visible: root.syncConfigured
           width: parent.width
           title: I18n.t("DRIVE SYNC", null, root.locale)
           iconName: Model.iconForStatus(root.syncInfo.state || "never")
@@ -711,13 +788,15 @@ Item {
           }
         }
 
-        Divider { visible: root.statusValid; width: parent.width }
+        Divider { visible: root.syncConfigured && (root.exportConfigured || root.backupConfigured || root.anyConfigured); width: parent.width }
 
         // ---------------------------------------------------------
         // 2. Docs Export
         // ---------------------------------------------------------
         SectionBox {
-          visible: root.statusValid
+          id: exportSection
+          objectName: "exportSection"
+          visible: root.exportConfigured
           width: parent.width
           title: I18n.t("DOCS EXPORT", null, root.locale)
           iconName: "document-export-symbolic"
@@ -764,13 +843,15 @@ Item {
           }
         }
 
-        Divider { visible: root.statusValid; width: parent.width }
+        Divider { visible: root.exportConfigured; width: parent.width }
 
         // ---------------------------------------------------------
         // 3. Encrypted Offsite Backup
         // ---------------------------------------------------------
         SectionBox {
-          visible: root.statusValid
+          id: backupSection
+          objectName: "backupSection"
+          visible: root.backupConfigured
           width: parent.width
           title: I18n.t("OFFSITE BACKUP", null, root.locale)
           iconName: "backup-shield-symbolic"
@@ -849,13 +930,15 @@ Item {
           }
         }
 
-        Divider { visible: root.statusValid; width: parent.width }
+        Divider { visible: root.backupConfigured; width: parent.width }
 
         // ---------------------------------------------------------
         // 4. Space & Folders
         // ---------------------------------------------------------
         SectionBox {
-          visible: root.statusValid
+          id: spaceSection
+          objectName: "spaceSection"
+          visible: root.anyConfigured && (root.syncConfigured || root.exportConfigured || !!root.diskInfo.mount)
           width: parent.width
           title: I18n.t("SPACE & FOLDERS", null, root.locale)
           iconName: "drive-harddisk-symbolic"
@@ -867,6 +950,8 @@ Item {
           onToggled: root.spaceExpanded = !root.spaceExpanded
 
           Rectangle {
+            objectName: "localDirCard"
+            visible: root.syncConfigured
             width: parent.width
             height: localDirRow.implicitHeight + root.tokens.sp2 * 2
             radius: root.tokens.rowRadius
@@ -935,6 +1020,8 @@ Item {
           }
 
           Rectangle {
+            objectName: "exportDirCard"
+            visible: root.exportConfigured
             width: parent.width
             height: exportDirRow.implicitHeight + root.tokens.sp2 * 2
             radius: root.tokens.rowRadius
@@ -1003,6 +1090,7 @@ Item {
           }
 
           Column {
+            visible: !!root.diskInfo.mount
             width: parent.width
             spacing: root.tokens.sp1
 
@@ -1040,13 +1128,15 @@ Item {
           }
         }
 
-        Divider { visible: root.statusValid; width: parent.width }
+        Divider { visible: root.anyConfigured; width: parent.width }
 
         // ---------------------------------------------------------
         // 5. Recent Log (hard-capped at 30 redacted entries)
         // ---------------------------------------------------------
         SectionBox {
-          visible: root.statusValid
+          id: logSection
+          objectName: "logSection"
+          visible: root.anyConfigured
           width: parent.width
           title: I18n.t("RECENT LOG", null, root.locale)
           iconName: "terminal-log-symbolic"
@@ -1159,6 +1249,8 @@ Item {
     // ---- Fixed Footer Actions ----
     Column {
       id: footerColumn
+      objectName: "footerColumn"
+      visible: root.syncConfigured || root.exportConfigured
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.bottom: parent.bottom
@@ -1211,7 +1303,7 @@ Item {
           primary: !root.isPaused && !root.isSyncing
           iconName: "sync-now-symbolic"
           busy: root.actionRunningName === "sync-now"
-          disabled: root.isSyncing || root.isActing
+          disabled: !root.syncConfigured || root.isSyncing || root.isActing
           label: root.actionRunningName === "sync-now"
             ? I18n.t("Starting sync...", null, root.locale)
             : I18n.t("Sync now", null, root.locale)
