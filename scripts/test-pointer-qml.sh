@@ -129,6 +129,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons
 import "orbital.gdrive" as GDrive
+import "orbital.gdrive/GDriveModel.js" as Model
 
 ShellRoot {
   id: root
@@ -222,6 +223,29 @@ ShellRoot {
         }
       }
 
+      function collectTruncatedTexts(item, out) {
+        if (!item || item.visible === false) return
+        if (item.hasOwnProperty("truncated") && item.hasOwnProperty("elide")) {
+          if (item.elide !== Text.ElideMiddle && item.truncated === true) {
+            out.push(item.text + " (w=" + Math.round(item.width) + ", iw=" + Math.round(item.implicitWidth) + ")")
+          }
+        }
+        var kids = item.children || []
+        for (var i = 0; i < kids.length; i++) {
+          collectTruncatedTexts(kids[i], out)
+        }
+      }
+
+      function checkNoTruncatedLabels(testWidth, testLocale, testFont) {
+        win.width = testWidth
+        content.locale = testLocale
+        tk.fontFamily = testFont || "sans"
+        wait(40)
+        var truncated = []
+        collectTruncatedTexts(content, truncated)
+        check(truncated.length === 0, "no truncated labels at width=" + testWidth + " locale=" + testLocale + " font=" + tk.fontFamily + " (found: " + truncated.join("; ") + ")")
+      }
+
       function runAll() {
         // 1. Initial read with 45 log lines -> capped at 30 in model and Repeater
         bw.refresh()
@@ -237,6 +261,76 @@ ShellRoot {
         var logRep = findByObjectName(content, "logRepeater")
         check(!!logRep, "logRepeater exists")
         check(logRep.count === 30, "logRepeater capped at 30 lines (got " + (logRep ? logRep.count : -1) + ")")
+
+        // 1b. Layout & truncation checks at 460px and minimum 380px in en and pt
+        var cap768 = typeof Model.maxPanelHeight === "function" ? Model.maxPanelHeight(768, 28, 16) : 0
+        check(cap768 > 0 && cap768 <= Math.round((768 - 28 - 32) * 0.72), "768px screen maxPanelHeight capped at ~70% usable (got " + cap768 + ")")
+        check(cap768 > 0 && cap768 + 28 + 16 * 2 <= 768, "panel clears bar and screen bounds at 768px")
+
+        win.height = cap768 > 0 ? cap768 : 496
+        wait(40)
+
+        checkNoTruncatedLabels(460, "en", "sans")
+        checkNoTruncatedLabels(460, "pt", "sans")
+        checkNoTruncatedLabels(380, "en", "sans")
+        checkNoTruncatedLabels(380, "pt", "sans")
+        checkNoTruncatedLabels(460, "en", "monospace")
+        checkNoTruncatedLabels(460, "pt", "monospace")
+        checkNoTruncatedLabels(380, "en", "monospace")
+        checkNoTruncatedLabels(380, "pt", "monospace")
+        tk.fontFamily = "sans"
+
+        // 1c. Scrollable body with visible scrollbar, fixed header/footer, wheel & keyboard scroll
+        win.width = 460
+        content.locale = "en"
+        wait(40)
+        var flick = findByObjectName(content, "sectionsFlick")
+        var sbar = findByObjectName(content, "bodyScrollBar")
+        var hdr = findByObjectName(content, "headerColumn")
+        var ftr = findByObjectName(content, "footerColumn")
+        check(!!flick && !!sbar && !!hdr && !!ftr, "scroll layout elements exist")
+        if (flick && sbar && hdr && ftr) {
+          var hdrY0 = hdr.y
+          var ftrY0 = ftr.y
+          var cols = findByObjectName(content, "sectionsColumn")
+          check(flick.contentHeight > flick.height, "body overflows and requires scrolling at 768px cap")
+          check(sbar.visible === true && sbar.opacity > 0.5, "bodyScrollBar is clearly visible when body overflows")
+          check(!!cols && cols.width + sbar.width <= flick.width, "bodyScrollBar does not overlap section content")
+          check(flick.y >= hdr.y + hdr.height, "body starts below fixed header")
+          check(flick.y + flick.height <= ftr.y, "body ends above fixed footer")
+
+          // Mouse wheel scroll
+          var yBeforeWheel = flick.contentY
+          mouseWheel(flick, flick.width / 2, flick.height / 2, 0, -240)
+          wait(60)
+          check(flick.contentY > yBeforeWheel, "mouse wheel scrolls body downward (before=" + yBeforeWheel + " after=" + flick.contentY + ")")
+          check(hdr.y === hdrY0 && ftr.y === ftrY0, "header and footer stay fixed during wheel scroll")
+
+          // Keyboard scroll (PageDown, End, Home, Down, Up)
+          content.forceActiveFocus()
+          wait(20)
+          var yBeforeKey = flick.contentY
+          keyClick(Qt.Key_PageDown)
+          wait(40)
+          check(flick.contentY > yBeforeKey, "PageDown scrolls body downward")
+          keyClick(Qt.Key_End)
+          wait(40)
+          check(flick.contentY >= flick.contentHeight - flick.height - 2, "End scrolls to bottom of body")
+          keyClick(Qt.Key_Home)
+          wait(40)
+          check(flick.contentY === 0, "Home returns to top of body")
+          keyClick(Qt.Key_Down)
+          wait(40)
+          check(flick.contentY > 0, "Down arrow scrolls body downward")
+          keyClick(Qt.Key_Up)
+          wait(40)
+          check(flick.contentY === 0, "Up arrow scrolls body back up")
+          check(hdr.y === hdrY0 && ftr.y === ftrY0, "header and footer stay fixed during keyboard scroll")
+        }
+
+        // Restore full height for remaining pointer click tests
+        win.height = 860
+        wait(40)
 
         // 2. Verify button states in ok mode (default 24h selected, Pause enabled, Resume disabled, Sync now enabled)
         var dur1h = findByObjectName(content, "pauseDur_1h")
@@ -308,9 +402,13 @@ ShellRoot {
         }
         check(bw.actionOk === false && bw.actionMessage.indexOf("lock") !== -1, "busy lock reported clearly: " + bw.actionMessage)
 
-        // 7. Click Open folder buttons -> invokes xdg-open with local_dir & export_dir
+        // 7. Scroll to & click Open folder buttons -> invokes xdg-open with local_dir & export_dir
+        content.ensureItemVisible(openLocalBtn)
+        wait(30)
         mouseClick(openLocalBtn, openLocalBtn.width / 2, openLocalBtn.height / 2)
         wait(40)
+        content.ensureItemVisible(openExportBtn)
+        wait(30)
         mouseClick(openExportBtn, openExportBtn.width / 2, openExportBtn.height / 2)
         wait(60)
 
@@ -333,6 +431,11 @@ ShellRoot {
         }
         check(syncBtn.disabled === true, "Sync now disabled while already syncing")
         check(bw.barVisible === true, "bar icon visible while syncing")
+        checkNoTruncatedLabels(380, "pt", "monospace")
+        win.width = 460
+        content.locale = "en"
+        tk.fontFamily = "sans"
+        wait(20)
 
         // 10. Partial configuration hides not_configured sections cleanly
         setStubMode("partial")
@@ -367,6 +470,11 @@ ShellRoot {
         check(footerCol.visible === false, "footer hidden when nothing configured")
         var openGuideBtn = findByObjectName(content, "openSetupGuideButton")
         check(!!openGuideBtn && openGuideBtn.visible === true, "openSetupGuideButton visible")
+        checkNoTruncatedLabels(380, "pt", "monospace")
+        win.width = 460
+        content.locale = "en"
+        tk.fontFamily = "sans"
+        wait(20)
         mouseClick(openGuideBtn, openGuideBtn.width / 2, openGuideBtn.height / 2)
         wait(60)
 

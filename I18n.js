@@ -129,7 +129,7 @@ var pt = {
 
   // Actions & feedback
   "Sync now": "Sincronizar agora",
-  "Starting sync...": "Iniciando sincronização…",
+  "Starting sync...": "Iniciando…",
   "Pause": "Pausar",
   "Pausing...": "Pausando…",
   "Resume": "Retomar",

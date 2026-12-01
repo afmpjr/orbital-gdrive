@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 - 2026-12-01
+
+### Fixed
+- Prevented label truncation in Drive Sync and Offsite Backup metric blocks (`StatGrid` 2x2 layout powered by `GDriveModel.syncMetricBlocks` and `GDriveModel.backupMetricBlocks`) as well as action buttons (`ActionButton` `implicitWidth` and proportional `RowLayout` footer sizing, plus concise `Starting sync...` translation in `I18n.js`) across both `en` and `pt` locales at 460 px and minimum 380 px panel widths.
+- Capped flyout height via `GDriveModel.maxPanelHeight` (~70% of usable screen height, leaving clear margin above/below the bar on 768 px screens) while keeping the header and action footer fixed.
+- Styled an always-visible vertical `ScrollBar` when the body overflows, reserved scrollbar gutter width so content never overlaps, and added keyboard (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`) plus focus-into-view scrolling alongside mouse wheel support.
+
 ## 0.2.0 - 2026-12-01
 
 ### Added

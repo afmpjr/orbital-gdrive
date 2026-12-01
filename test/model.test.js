@@ -312,3 +312,52 @@ test("optional not_configured sections are ignored by overall and hidden cleanly
   assert.equal(Model.tooltipFor(none.status, "not_configured", "en"), "Google Drive: Not configured");
   assert.equal(Model.tooltipFor(none.status, "not_configured", "pt"), "Google Drive: Não configurado");
 });
+
+test("maxPanelHeight caps panel to ~70% of usable screen height without overlapping bar", () => {
+  assert.equal(Model.maxPanelHeight(0, 28, 16), 0);
+  assert.equal(Model.maxPanelHeight(-100, 28, 16), 0);
+
+  // 1366x768 screen with 28px bottom bar and 16px edge insets -> usable = 708px, 70% = 496px
+  const cap768 = Model.maxPanelHeight(768, 28, 16);
+  assert.equal(cap768, 496);
+  assert.ok(cap768 <= Math.round(708 * 0.72));
+  assert.ok(cap768 + 28 + 16 * 2 <= 768);
+
+  // 1920x1080 screen -> usable = 1020px, 70% = 714px
+  const cap1080 = Model.maxPanelHeight(1080, 28, 16);
+  assert.equal(cap1080, 714);
+  assert.ok(cap1080 + 28 + 16 * 2 <= 1080);
+
+  // Compact viewport never exceeds usable height
+  const capSmall = Model.maxPanelHeight(300, 28, 16);
+  assert.ok(capSmall <= 300 - 28 - 32);
+  assert.ok(capSmall >= 220);
+});
+
+test("sync and backup metric block helpers return localised labels and values in en and pt", () => {
+  const syncEn = Model.syncMetricBlocks({ transferred: 3, deleted: 1, conflicts: 2, errors: 0 }, "en");
+  assert.equal(syncEn.length, 4);
+  assert.deepEqual(syncEn.map((m) => m.label), ["Transferred", "Deleted", "Conflicts", "Errors"]);
+  assert.deepEqual(syncEn.map((m) => m.value), ["3", "1", "2", "0"]);
+  assert.equal(syncEn[2].warn, true);
+  assert.equal(syncEn[3].alert, false);
+
+  const syncPt = Model.syncMetricBlocks({ transferred: null, deleted: 0, conflicts: 0, errors: 4 }, "pt");
+  assert.deepEqual(syncPt.map((m) => m.label), ["Transferidos", "Apagados", "Conflitos", "Erros"]);
+  assert.equal(syncPt[0].value, "N/D");
+  assert.equal(syncPt[3].alert, true);
+
+  const backupEn = Model.backupMetricBlocks({ postgres_dumps: 3, ai_memory_archives: 1, env_sent: 25, env_failed: 0 }, "en");
+  assert.equal(backupEn.length, 4);
+  assert.deepEqual(backupEn.map((m) => m.label), ["Postgres dumps", "ai-memory archives", ".env sent", ".env failed"]);
+  assert.deepEqual(backupEn.map((m) => m.value), ["3", "1", "25", "0"]);
+  assert.equal(backupEn[3].alert, false);
+
+  const backupPt = Model.backupMetricBlocks({ postgres_dumps: 2, ai_memory_archives: 1, env_sent: 10, env_failed: 1 }, "pt");
+  assert.deepEqual(backupPt.map((m) => m.label), ["Dumps Postgres", "Arquivos ai-memory", ".env enviados", ".env com falha"]);
+  assert.equal(backupPt[3].alert, true);
+
+  for (const item of syncEn.concat(syncPt, backupEn, backupPt)) {
+    assert.ok(item.label.length > 0 && item.label.length <= 20, "metric label too long: " + item.label);
+  }
+});

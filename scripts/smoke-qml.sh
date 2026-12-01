@@ -155,22 +155,31 @@ ShellRoot {
     }
   }
 
+  property bool readStarted: false
+  property int waitLoops: 0
+
   Timer {
     interval: 100
     running: true
     onTriggered: {
       console.log("PRE_READ hasInitialRead=" + bw.hasInitialRead + " visible=" + bw.visible + " width=" + bw.implicitWidth)
+      root.readStarted = true
       bw.refresh()
     }
   }
 
   Timer {
-    interval: 550
-    running: true
+    interval: 50
+    running: root.readStarted
+    repeat: true
     onTriggered: {
-      console.log("POST_READ overall=" + bw.overall + " valid=" + bw.statusValid + " visible=" + bw.visible + " width=" + bw.implicitWidth)
-      console.log("QML_SMOKE_OK")
-      Qt.quit()
+      root.waitLoops += 1
+      if ((bw.hasInitialRead && !bw.refreshing) || root.waitLoops >= 80) {
+        stop()
+        console.log("POST_READ overall=" + bw.overall + " valid=" + bw.statusValid + " visible=" + bw.visible + " width=" + bw.implicitWidth)
+        console.log("QML_SMOKE_OK")
+        Qt.quit()
+      }
     }
   }
 }
@@ -205,5 +214,6 @@ run_case "error" "error" "true"
 run_case "paused" "paused" "true"
 run_case "fail" "unavailable" "true"
 run_case "invalid" "unavailable" "true"
+ORBITAL_LANG=pt run_case "paused" "paused" "true"
 
 echo "qml-smoke: ok"

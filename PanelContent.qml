@@ -66,11 +66,61 @@ Item {
     + tokens.sp2
     + tokens.padding * 2
 
+  focus: true
+
   Component.onCompleted: Model.setI18n(I18n)
 
-  Keys.onEscapePressed: function(event) {
-    root.closeRequested()
-    event.accepted = true
+  function clampContentY(targetY) {
+    var maxY = Math.max(0, sectionsFlick.contentHeight - sectionsFlick.height)
+    return Math.max(0, Math.min(maxY, targetY))
+  }
+
+  function scrollBodyBy(deltaY) {
+    if (sectionsFlick.contentHeight <= sectionsFlick.height + 1) return false
+    sectionsFlick.contentY = clampContentY(sectionsFlick.contentY + deltaY)
+    return true
+  }
+
+  function ensureItemVisible(item) {
+    if (!item || sectionsFlick.contentHeight <= sectionsFlick.height + 1) return
+    var mapped = item.mapToItem(sectionsColumn, 0, 0)
+    var top = mapped.y
+    var bottom = top + item.height
+    var pad = root.tokens.sp1
+    if (top < sectionsFlick.contentY + pad) {
+      sectionsFlick.contentY = clampContentY(top - pad)
+    } else if (bottom > sectionsFlick.contentY + sectionsFlick.height - pad) {
+      sectionsFlick.contentY = clampContentY(bottom - sectionsFlick.height + pad)
+    }
+  }
+
+  Keys.onPressed: function(event) {
+    if (event.key === Qt.Key_Escape) {
+      root.closeRequested()
+      event.accepted = true
+      return
+    }
+    var lineStep = Style.space(48)
+    var pageStep = Math.max(lineStep, Math.round(sectionsFlick.height * 0.85))
+    if (event.key === Qt.Key_Down) {
+      if (root.scrollBodyBy(lineStep)) event.accepted = true
+    } else if (event.key === Qt.Key_Up) {
+      if (root.scrollBodyBy(-lineStep)) event.accepted = true
+    } else if (event.key === Qt.Key_PageDown) {
+      if (root.scrollBodyBy(pageStep)) event.accepted = true
+    } else if (event.key === Qt.Key_PageUp) {
+      if (root.scrollBodyBy(-pageStep)) event.accepted = true
+    } else if (event.key === Qt.Key_Home) {
+      if (sectionsFlick.contentHeight > sectionsFlick.height + 1) {
+        sectionsFlick.contentY = 0
+        event.accepted = true
+      }
+    } else if (event.key === Qt.Key_End) {
+      if (sectionsFlick.contentHeight > sectionsFlick.height + 1) {
+        sectionsFlick.contentY = clampContentY(sectionsFlick.contentHeight)
+        event.accepted = true
+      }
+    }
   }
 
   function formatRunLine(lastRun) {
@@ -220,6 +270,28 @@ Item {
     }
   }
 
+  component StatGrid: Grid {
+    id: sg
+    property var items: []
+    columns: 2
+    columnSpacing: root.tokens.sp1
+    rowSpacing: root.tokens.sp1
+    readonly property real cellW: (width - columnSpacing * (columns - 1)) / columns
+
+    Repeater {
+      model: sg.items
+
+      delegate: StatPill {
+        required property var modelData
+        width: sg.cellW
+        label: modelData.label
+        value: modelData.value
+        warn: modelData.warn === true
+        alert: modelData.alert === true
+      }
+    }
+  }
+
   component ActionButton: Rectangle {
     id: ab
     property string label: ""
@@ -232,6 +304,8 @@ Item {
     signal activated()
 
     readonly property bool interactiveEnabled: !disabled && !busy
+    readonly property int iconAllowance: iconName !== "" ? (compact ? 12 + root.tokens.sp1 : 14 + root.tokens.sp1) : 0
+    readonly property int horizontalPad: root.tokens.sp2 * 2
     readonly property color fillBase: primary
       ? root.tokens.alpha(root.tokens.accent, abMouse.containsMouse && interactiveEnabled ? 0.28 : 0.18)
       : (selected
@@ -241,6 +315,7 @@ Item {
       ? root.tokens.alpha(root.tokens.accent, interactiveEnabled || selected ? 0.65 : 0.28)
       : root.tokens.outline
 
+    implicitWidth: abText.implicitWidth + iconAllowance + horizontalPad
     height: compact ? root.tokens.miniHeight : root.tokens.buttonHeight
     radius: root.tokens.controlRadius
     color: abMouse.pressed && interactiveEnabled ? root.tokens.pressed : fillBase
@@ -277,9 +352,10 @@ Item {
     }
 
     Row {
+      id: abRow
       anchors.centerIn: parent
       spacing: root.tokens.sp1
-      width: Math.min(implicitWidth, parent.width - root.tokens.sp2)
+      width: Math.min(abText.implicitWidth + ab.iconAllowance, Math.max(0, parent.width - ab.horizontalPad))
 
       SvgIcon {
         visible: ab.iconName !== ""
@@ -298,6 +374,7 @@ Item {
       }
 
       Text {
+        id: abText
         textFormat: Text.PlainText
         text: ab.label
         color: (ab.primary || ab.selected) ? root.tokens.accentText : root.tokens.text
@@ -305,7 +382,7 @@ Item {
         font.pixelSize: ab.compact ? root.tokens.fontLabel : root.tokens.fontBody
         font.bold: true
         elide: Text.ElideRight
-        width: Math.min(implicitWidth, ab.width - root.tokens.sp2 - (ab.iconName !== "" ? (ab.compact ? 16 : 18) : 0))
+        width: Math.min(implicitWidth, Math.max(0, ab.width - ab.horizontalPad - ab.iconAllowance))
         anchors.verticalCenter: parent.verticalCenter
       }
     }
@@ -332,6 +409,7 @@ Item {
       border.color: secHeader.activeFocus ? root.tokens.accent : "transparent"
       border.width: secHeader.activeFocus ? root.tokens.ringWidth : 0
       activeFocusOnTab: true
+      onActiveFocusChanged: if (activeFocus) root.ensureItemVisible(secHeader)
 
       Keys.onReturnPressed: sec.toggled()
       Keys.onEnterPressed: sec.toggled()
@@ -428,6 +506,7 @@ Item {
     // ---- Fixed Header ----
     Column {
       id: headerColumn
+      objectName: "headerColumn"
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.top: parent.top
@@ -596,6 +675,7 @@ Item {
     // ---- Scrollable Body ----
     Flickable {
       id: sectionsFlick
+      objectName: "sectionsFlick"
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.top: headerColumn.bottom
@@ -607,12 +687,36 @@ Item {
       contentHeight: sectionsColumn.implicitHeight
       boundsBehavior: Flickable.StopAtBounds
       flickableDirection: Flickable.VerticalFlick
+      readonly property bool scrollable: contentHeight > height + 1
 
-      ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+      ScrollBar.vertical: ScrollBar {
+        id: bodyScrollBar
+        objectName: "bodyScrollBar"
+        width: Style.space(8)
+        policy: sectionsFlick.scrollable ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+        visible: sectionsFlick.scrollable
+        opacity: 1.0
+        hoverEnabled: true
+
+        contentItem: Rectangle {
+          implicitWidth: Style.space(6)
+          radius: width / 2
+          color: bodyScrollBar.pressed
+            ? root.tokens.accent
+            : (bodyScrollBar.hovered ? root.tokens.text : root.tokens.alpha(root.tokens.textSecondary, 0.72))
+        }
+
+        background: Rectangle {
+          implicitWidth: Style.space(8)
+          radius: width / 2
+          color: root.tokens.alpha(root.tokens.text, 0.08)
+        }
+      }
 
       Column {
         id: sectionsColumn
-        width: sectionsFlick.width
+        objectName: "sectionsColumn"
+        width: sectionsFlick.width - (bodyScrollBar.visible ? bodyScrollBar.width + root.tokens.sp1 : 0)
         spacing: root.tokens.sp2
 
         // Unavailable empty-state card
@@ -757,34 +861,9 @@ Item {
             valueColor: root.isPaused ? root.tokens.warningText : root.tokens.text
           }
 
-          Row {
+          StatGrid {
             width: parent.width
-            spacing: root.tokens.sp1
-            readonly property var counts: root.syncInfo.last_counts || ({})
-            readonly property real cellW: (width - spacing * 3) / 4
-
-            StatPill {
-              width: parent.cellW
-              label: I18n.t("Transferred", null, root.locale)
-              value: parent.counts.transferred !== null && parent.counts.transferred !== undefined ? String(parent.counts.transferred) : I18n.t("N/D", null, root.locale)
-            }
-            StatPill {
-              width: parent.cellW
-              label: I18n.t("Deleted", null, root.locale)
-              value: parent.counts.deleted !== null && parent.counts.deleted !== undefined ? String(parent.counts.deleted) : I18n.t("N/D", null, root.locale)
-            }
-            StatPill {
-              width: parent.cellW
-              label: I18n.t("Conflicts", null, root.locale)
-              value: parent.counts.conflicts !== null && parent.counts.conflicts !== undefined ? String(parent.counts.conflicts) : I18n.t("N/D", null, root.locale)
-              warn: Number(parent.counts.conflicts || 0) > 0
-            }
-            StatPill {
-              width: parent.cellW
-              label: I18n.t("Errors", null, root.locale)
-              value: parent.counts.errors !== null && parent.counts.errors !== undefined ? String(parent.counts.errors) : I18n.t("N/D", null, root.locale)
-              alert: Number(parent.counts.errors || 0) > 0
-            }
+            items: Model.syncMetricBlocks(root.syncInfo.last_counts, root.locale)
           }
         }
 
@@ -881,33 +960,9 @@ Item {
             value: root.formatNextRunLine(root.backupInfo, false)
           }
 
-          Row {
+          StatGrid {
             width: parent.width
-            spacing: root.tokens.sp1
-            readonly property var summary: root.backupInfo.last_log_summary || ({})
-            readonly property real cellW: (width - spacing * 3) / 4
-
-            StatPill {
-              width: parent.cellW
-              label: I18n.t("Postgres dumps", null, root.locale)
-              value: parent.summary.postgres_dumps !== null && parent.summary.postgres_dumps !== undefined ? String(parent.summary.postgres_dumps) : I18n.t("N/D", null, root.locale)
-            }
-            StatPill {
-              width: parent.cellW
-              label: I18n.t("ai-memory archives", null, root.locale)
-              value: parent.summary.ai_memory_archives !== null && parent.summary.ai_memory_archives !== undefined ? String(parent.summary.ai_memory_archives) : I18n.t("N/D", null, root.locale)
-            }
-            StatPill {
-              width: parent.cellW
-              label: I18n.t(".env sent", null, root.locale)
-              value: parent.summary.env_sent !== null && parent.summary.env_sent !== undefined ? String(parent.summary.env_sent) : I18n.t("N/D", null, root.locale)
-            }
-            StatPill {
-              width: parent.cellW
-              label: I18n.t(".env failed", null, root.locale)
-              value: parent.summary.env_failed !== null && parent.summary.env_failed !== undefined ? String(parent.summary.env_failed) : I18n.t("N/D", null, root.locale)
-              alert: Number(parent.summary.env_failed || 0) > 0
-            }
+            items: Model.backupMetricBlocks(root.backupInfo.last_log_summary, root.locale)
           }
 
           KeyValueRow {
@@ -1011,9 +1066,11 @@ Item {
                 compact: true
                 iconName: "folder-open-symbolic"
                 label: I18n.t("Open folder", null, root.locale)
-                width: Math.max(Style.space(104), implicitWidth)
+                Layout.preferredWidth: Math.max(Style.space(104), implicitWidth)
+                Layout.minimumWidth: implicitWidth
                 disabled: !root.syncInfo.local_dir
                 Accessible.name: I18n.t("Open local Drive folder", null, root.locale)
+                onActiveFocusChanged: if (activeFocus) root.ensureItemVisible(openLocalFolderBtn)
                 onActivated: root.openFolderRequested(root.syncInfo.local_dir)
               }
             }
@@ -1081,9 +1138,11 @@ Item {
                 compact: true
                 iconName: "folder-open-symbolic"
                 label: I18n.t("Open folder", null, root.locale)
-                width: Math.max(Style.space(104), implicitWidth)
+                Layout.preferredWidth: Math.max(Style.space(104), implicitWidth)
+                Layout.minimumWidth: implicitWidth
                 disabled: !root.exportInfo.export_dir
                 Accessible.name: I18n.t("Open exported Docs folder", null, root.locale)
+                onActiveFocusChanged: if (activeFocus) root.ensureItemVisible(openExportFolderBtn)
                 onActivated: root.openFolderRequested(root.exportInfo.export_dir)
               }
             }
@@ -1149,6 +1208,7 @@ Item {
             visible: root.cappedLogEntries.length > 0
             width: parent.width
             textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
             text: I18n.t("Showing up to %d redacted entries", [Model.MAX_LOG_LINES], root.locale)
             color: root.tokens.textSecondary
             font.family: root.tokens.fontFamily
@@ -1167,6 +1227,9 @@ Item {
 
             Text {
               anchors.centerIn: parent
+              width: parent.width - root.tokens.sp2 * 2
+              horizontalAlignment: Text.AlignHCenter
+              wrapMode: Text.WordWrap
               textFormat: Text.PlainText
               text: I18n.t("No recent log entries.", null, root.locale)
               color: root.tokens.textSecondary
@@ -1291,15 +1354,15 @@ Item {
         }
       }
 
-      Row {
+      RowLayout {
         width: parent.width
         spacing: root.tokens.sp2
-        readonly property real btnW: (width - spacing * 2) / 3
 
         ActionButton {
           id: syncNowBtn
           objectName: "syncNowButton"
-          width: parent.btnW
+          Layout.fillWidth: true
+          Layout.preferredWidth: implicitWidth
           primary: !root.isPaused && !root.isSyncing
           iconName: "sync-now-symbolic"
           busy: root.actionRunningName === "sync-now"
@@ -1313,7 +1376,8 @@ Item {
         ActionButton {
           id: pauseBtn
           objectName: "pauseButton"
-          width: parent.btnW
+          Layout.fillWidth: true
+          Layout.preferredWidth: implicitWidth
           iconName: "pause-symbolic"
           busy: root.actionRunningName === "pause"
           disabled: root.isPaused || root.isActing
@@ -1326,7 +1390,8 @@ Item {
         ActionButton {
           id: resumeBtn
           objectName: "resumeButton"
-          width: parent.btnW
+          Layout.fillWidth: true
+          Layout.preferredWidth: implicitWidth
           primary: root.isPaused
           iconName: "play-symbolic"
           busy: root.actionRunningName === "resume"

@@ -48,10 +48,9 @@ Panel {
   readonly property int configuredWidth: Math.max(Style.space(380), Number(setting("panelWidth", tokens.cardWidth)) || tokens.cardWidth)
 
   function maxPanelHeight() {
-    var h = Number(panel.screenH)
-    if (!isFinite(h) || h <= 0) return 0
-    var barT = Math.max(0, Number(panel.barThickness) || 0)
-    return Math.max(220, h - barT - panelEdgeInset * 2)
+    var barPos = panel.barPos || "top"
+    var barT = (barPos === "top" || barPos === "bottom") ? Math.max(0, Number(panel.barThickness) || 0) : 0
+    return Model.maxPanelHeight(panel.screenH, barT, root.panelEdgeInset)
   }
 
   KeyboardPanel {
