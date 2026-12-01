@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# Offscreen QtTest pointer & keyboard regression test for orbital.gdrive
+# PanelContent + BarWidget. Stubs `gdrive-status` and `xdg-open` in PATH.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SHELL_SRC="${OMARCHY_SHELL_DIR:-/usr/share/omarchy/shell}"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/gdrive-pointer-test.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+for d in Commons Ui services; do
+  ln -s "$SHELL_SRC/$d" "$WORK/$d"
+done
+
+mkdir -p "$WORK/orbital.gdrive" "$WORK/bin" "$WORK/xdg-runtime"
+chmod 700 "$WORK/xdg-runtime"
+for item in "$ROOT_DIR"/*; do
+  ln -s "$item" "$WORK/orbital.gdrive/$(basename "$item")"
+done
+
+CALL_LOG="$WORK/calls.log"
+STATE_FILE="$WORK/stub-mode.txt"
+echo "ok" > "$STATE_FILE"
+
+cat >"$WORK/bin/gdrive-status" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "gdrive-status \$*" >> "$CALL_LOG"
+mode="\$(cat "$STATE_FILE")"
+
+if [[ "\${1:-}" == "--json" ]]; then
+  if [[ "\$mode" == "fail" ]]; then
+    echo "stub status failure" >&2
+    exit 1
+  fi
+  python3 - "\$mode" <<'PY'
+import json, sys
+mode = sys.argv[1]
+logs = [{"ts": "2026-12-01T08:00:00Z", "level": "INFO", "message": f"redacted line {i}"} for i in range(1, 46)]
+if mode == "emptylog":
+    logs = []
+    mode = "ok"
+payload = {
+    "schema_version": 1,
+    "generated_at": "2026-12-01T10:00:00Z",
+    "overall": mode,
+    "sync": {
+        "state": mode if mode != "paused" else "paused",
+        "last_run": {"started_at": "2026-12-01T04:30:00Z", "finished_at": "2026-12-01T04:31:15Z", "duration_s": 75, "result": "success", "exit_code": 0},
+        "next_run": "2026-12-02T04:30:00Z",
+        "timer_active": mode != "paused",
+        "local_dir": "/tmp/stub-drive-dir",
+        "local_size_bytes": 5591836897,
+        "local_files": 2014,
+        "last_counts": {"transferred": 1, "deleted": 0, "conflicts": 0, "errors": 0},
+    },
+    "export": {
+        "state": "ok",
+        "last_run": {"started_at": "2026-12-01T05:00:00Z", "finished_at": "2026-12-01T05:00:22Z", "duration_s": 22, "result": "success", "exit_code": 0},
+        "next_run": "2026-12-02T05:00:00Z",
+        "timer_active": mode != "paused",
+        "export_dir": "/tmp/stub-export-dir",
+        "exported_files": 718,
+        "export_size_bytes": 141076635,
+    },
+    "backup": {
+        "state": "ok",
+        "last_run": {"started_at": "2026-12-01T03:00:00Z", "finished_at": "2026-12-01T03:02:10Z", "duration_s": 130, "result": "success", "exit_code": 0},
+        "next_run": "2026-12-02T03:00:00Z",
+        "timer_active": True,
+        "last_log_summary": {"postgres_dumps": 3, "ai_memory_archives": 1, "env_sent": 25, "env_failed": 0, "failed_stages": []},
+        "remote_size_bytes": None,
+    },
+    "disk": {"mount": "/tmp", "total_bytes": 678081269760, "free_bytes": 389947879424, "used_percent": 42.4},
+    "paused": {"is_paused": mode == "paused", "since": "2026-12-01T09:00:00Z" if mode == "paused" else None, "resume_at": "2026-12-02T09:00:00Z" if mode == "paused" else None},
+    "log": logs,
+}
+print(json.dumps(payload))
+PY
+  exit 0
+fi
+
+if [[ "\${1:-}" == "--sync-now" ]]; then
+  if [[ "\$mode" == "busy" ]]; then
+    echo '{"started": false, "reason": "shared lock is held (exit 75)", "exit_code": 75}'
+    exit 0
+  fi
+  echo '{"started": true, "units": ["gdrive-bisync.service"], "paused": false, "reason": "triggered sync"}'
+  exit 0
+fi
+
+if [[ "\${1:-}" == "--pause" ]]; then
+  echo "paused" > "$STATE_FILE"
+  echo '{"paused": true, "since": "2026-12-01T10:00:00Z", "resume_at": "2026-12-01T11:00:00Z", "duration_seconds": 3600}'
+  exit 0
+fi
+
+if [[ "\${1:-}" == "--resume" ]]; then
+  echo "ok" > "$STATE_FILE"
+  echo '{"resumed": true, "was_paused": true}'
+  exit 0
+fi
+
+exit 2
+EOF
+chmod +x "$WORK/bin/gdrive-status"
+
+cat >"$WORK/bin/xdg-open" <<EOF
+#!/usr/bin/env bash
+echo "xdg-open \$*" >> "$CALL_LOG"
+exit 0
+EOF
+chmod +x "$WORK/bin/xdg-open"
+
+cat >"$WORK/bin/set-stub-mode" <<EOF
+#!/usr/bin/env bash
+echo "\$1" > "$STATE_FILE"
+exit 0
+EOF
+chmod +x "$WORK/bin/set-stub-mode"
+
+cat >"$WORK/shell.qml" <<'EOF'
+import QtQuick
+import QtTest
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "orbital.gdrive" as GDrive
+
+ShellRoot {
+  id: root
+  property int failCount: 0
+
+  QtObject {
+    id: fakeBar
+    property color foreground: "#ffffff"
+    property color barForeground: "#ffffff"
+    property color urgent: "#e86a6a"
+    property bool foregroundAnimationEnabled: false
+    property string fontFamily: "sans"
+    property string position: "bottom"
+    readonly property bool vertical: false
+    readonly property int barSize: 26
+    property var activePopout: null
+    function showTooltip(t, s) {}
+    function hideTooltip(t) {}
+    function registerClickTarget(t) {}
+    function unregisterClickTarget(t) {}
+    function requestPopout(o) { activePopout = o }
+    function releasePopout(o) { if (activePopout === o) activePopout = null }
+    function moduleWidgets(name) { return [bw] }
+  }
+
+  GDrive.PopupTokens { id: tk }
+
+  GDrive.BarWidget {
+    id: bw
+    bar: fakeBar
+    pausedPolling: true
+  }
+
+  Window {
+    id: win
+    width: 460
+    height: 860
+    visible: true
+
+    GDrive.PanelContent {
+      id: content
+      anchors.fill: parent
+      tokens: tk
+      statusData: bw.gdriveStatus
+      statusValid: bw.statusValid
+      hasInitialRead: bw.hasInitialRead
+      futureSchema: bw.futureSchema
+      schemaVersion: bw.schemaVersion
+      statusError: bw.statusError
+      lastReadMs: bw.lastReadMs
+      actionRunningName: bw.actionRunningName
+      actionMessage: bw.actionMessage
+      actionOk: bw.actionOk
+      refreshing: bw.refreshing
+
+      onRefreshRequested: bw.refresh()
+      onActionRequested: function(name, dur) { bw.runAction(name, dur) }
+      onOpenFolderRequested: function(dirPath) { bw.openFolder(dirPath) }
+    }
+
+    TestCase {
+      id: tc
+      name: "GDrivePointerTest"
+      when: false
+
+      function check(cond, msg) {
+        if (!cond) {
+          root.failCount += 1
+          console.error("FAIL: " + msg)
+        }
+      }
+
+      function findByObjectName(item, name) {
+        if (!item) return null
+        if (item.objectName === name) return item
+        var kids = item.children || []
+        for (var i = 0; i < kids.length; i++) {
+          var found = findByObjectName(kids[i], name)
+          if (found) return found
+        }
+        return null
+      }
+
+      function setStubMode(m) {
+        modeSetter.command = ["set-stub-mode", m]
+        modeSetter.running = true
+        for (var i = 0; i < 20; i++) {
+          wait(20)
+          if (!modeSetter.running) break
+        }
+      }
+
+      function runAll() {
+        // 1. Initial read with 45 log lines -> capped at 30 in model and Repeater
+        bw.refresh()
+        for (var w = 0; w < 40; w++) {
+          wait(40)
+          if (bw.hasInitialRead && !bw.refreshing) break
+        }
+        wait(40)
+        check(bw.hasInitialRead === true, "initial read completed")
+        check(bw.overall === "ok", "initial overall is ok")
+        check(bw.barVisible === false, "bar icon hidden on ok")
+
+        var logRep = findByObjectName(content, "logRepeater")
+        check(!!logRep, "logRepeater exists")
+        check(logRep.count === 30, "logRepeater capped at 30 lines (got " + (logRep ? logRep.count : -1) + ")")
+
+        // 2. Verify button states in ok mode (default 24h selected, Pause enabled, Resume disabled, Sync now enabled)
+        var dur1h = findByObjectName(content, "pauseDur_1h")
+        var dur24h = findByObjectName(content, "pauseDur_24h")
+        var syncBtn = findByObjectName(content, "syncNowButton")
+        var pauseBtn = findByObjectName(content, "pauseButton")
+        var resumeBtn = findByObjectName(content, "resumeButton")
+        var openLocalBtn = findByObjectName(content, "openLocalFolderButton")
+        var openExportBtn = findByObjectName(content, "openExportFolderButton")
+        var refreshBtn = findByObjectName(content, "refreshButton")
+
+        check(!!dur1h && !!dur24h && !!syncBtn && !!pauseBtn && !!resumeBtn && !!openLocalBtn && !!openExportBtn && !!refreshBtn, "all panel buttons exist")
+        check(dur24h.selected === true, "24h is default pause duration")
+        check(syncBtn.disabled === false, "Sync now enabled in ok mode")
+        check(pauseBtn.disabled === false, "Pause enabled in ok mode")
+        check(resumeBtn.disabled === true, "Resume disabled when not paused")
+
+        // 3. Click 1h then click Pause -> runs gdrive-status --pause --for 1h
+        mouseClick(dur1h, dur1h.width / 2, dur1h.height / 2)
+        wait(30)
+        check(content.selectedPauseDuration === "1h", "clicking 1h selects 1h")
+        mouseClick(pauseBtn, pauseBtn.width / 2, pauseBtn.height / 2)
+        for (var w2 = 0; w2 < 40; w2++) {
+          wait(40)
+          if (!bw.isActing) break
+        }
+        check(bw.actionOk === true, "pause action succeeded: " + bw.actionMessage)
+
+        // Refresh into paused state -> bar becomes visible, Pause disabled, Resume enabled
+        bw.refresh()
+        for (var w3 = 0; w3 < 40; w3++) {
+          wait(40)
+          if (!bw.refreshing && bw.overall === "paused") break
+        }
+        check(bw.overall === "paused", "stub transitioned to paused")
+        check(bw.barVisible === true, "bar icon appears when paused")
+        check(pauseBtn.disabled === true, "Pause disabled when already paused")
+        check(resumeBtn.disabled === false, "Resume enabled when paused")
+
+        // 4. Click Resume -> runs gdrive-status --resume
+        mouseClick(resumeBtn, resumeBtn.width / 2, resumeBtn.height / 2)
+        for (var w4 = 0; w4 < 40; w4++) {
+          wait(40)
+          if (!bw.isActing) break
+        }
+        check(bw.actionOk === true, "resume action succeeded: " + bw.actionMessage)
+
+        bw.refresh()
+        for (var w5 = 0; w5 < 40; w5++) {
+          wait(40)
+          if (!bw.refreshing && bw.overall === "ok") break
+        }
+        check(bw.overall === "ok", "returned to ok after resume")
+
+        // 5. Click Sync now -> runs gdrive-status --sync-now
+        mouseClick(syncBtn, syncBtn.width / 2, syncBtn.height / 2)
+        for (var w6 = 0; w6 < 40; w6++) {
+          wait(40)
+          if (!bw.isActing) break
+        }
+        check(bw.actionOk === true, "sync-now action succeeded: " + bw.actionMessage)
+
+        // 6. Lock busy (exit_code 75) produces clear non-ok error banner
+        setStubMode("busy")
+        mouseClick(syncBtn, syncBtn.width / 2, syncBtn.height / 2)
+        for (var w7 = 0; w7 < 40; w7++) {
+          wait(40)
+          if (!bw.isActing) break
+        }
+        check(bw.actionOk === false && bw.actionMessage.indexOf("lock") !== -1, "busy lock reported clearly: " + bw.actionMessage)
+
+        // 7. Click Open folder buttons -> invokes xdg-open with local_dir & export_dir
+        mouseClick(openLocalBtn, openLocalBtn.width / 2, openLocalBtn.height / 2)
+        wait(40)
+        mouseClick(openExportBtn, openExportBtn.width / 2, openExportBtn.height / 2)
+        wait(60)
+
+        // 8. Empty log state renders emptyLogBox cleanly
+        setStubMode("emptylog")
+        mouseClick(refreshBtn, refreshBtn.width / 2, refreshBtn.height / 2)
+        for (var w8 = 0; w8 < 40; w8++) {
+          wait(40)
+          if (!bw.refreshing && logRep.count === 0) break
+        }
+        var emptyBox = findByObjectName(content, "emptyLogBox")
+        check(logRep.count === 0 && !!emptyBox && emptyBox.visible === true, "empty log state visible when log is empty")
+
+        // 9. Syncing state disables Sync now button
+        setStubMode("syncing")
+        bw.refresh()
+        for (var w9 = 0; w9 < 40; w9++) {
+          wait(40)
+          if (!bw.refreshing && bw.overall === "syncing") break
+        }
+        check(syncBtn.disabled === true, "Sync now disabled while already syncing")
+        check(bw.barVisible === true, "bar icon visible while syncing")
+
+        // 10. Command failure -> unavailable state without crashing
+        setStubMode("fail")
+        bw.refresh()
+        for (var w10 = 0; w10 < 40; w10++) {
+          wait(40)
+          if (!bw.refreshing && bw.overall === "unavailable") break
+        }
+        var unavailBox = findByObjectName(content, "unavailableBox")
+        check(bw.overall === "unavailable" && bw.statusValid === false && !!unavailBox && unavailBox.visible === true,
+          "command failure sets unavailable cleanly")
+
+        console.log("GDRIVE_POINTER_TEST_DONE failures=" + root.failCount)
+        Qt.quit()
+      }
+    }
+  }
+
+  Process {
+    id: modeSetter
+    command: []
+  }
+
+  Timer {
+    interval: 150
+    running: true
+    onTriggered: tc.runAll()
+  }
+}
+EOF
+
+LOG="$WORK/pointer.log"
+PATH="$WORK/bin:$PATH" XDG_RUNTIME_DIR="$WORK/xdg-runtime" QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME="" \
+  timeout 25 quickshell -n -p "$WORK" >"$LOG" 2>&1 || true
+
+if ! grep -q "GDRIVE_POINTER_TEST_DONE failures=0" "$LOG"; then
+  cat "$LOG" >&2
+  exit 1
+fi
+
+grep -q "^gdrive-status --pause --for 1h$" "$CALL_LOG" || { echo "FAIL: missing --pause --for 1h call" >&2; cat "$CALL_LOG" >&2; exit 1; }
+grep -q "^gdrive-status --resume$" "$CALL_LOG" || { echo "FAIL: missing --resume call" >&2; cat "$CALL_LOG" >&2; exit 1; }
+grep -q "^gdrive-status --sync-now$" "$CALL_LOG" || { echo "FAIL: missing --sync-now call" >&2; cat "$CALL_LOG" >&2; exit 1; }
+grep -q "^xdg-open /tmp/stub-drive-dir$" "$CALL_LOG" || { echo "FAIL: missing xdg-open local_dir call" >&2; cat "$CALL_LOG" >&2; exit 1; }
+grep -q "^xdg-open /tmp/stub-export-dir$" "$CALL_LOG" || { echo "FAIL: missing xdg-open export_dir call" >&2; cat "$CALL_LOG" >&2; exit 1; }
+
+echo "gdrive-pointer-qml-test: ok"

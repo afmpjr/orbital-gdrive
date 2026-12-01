@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "orbital.gdrive",
+  "name": "Orbital Google Drive",
+  "version": "0.1.0",
+  "author": "Antonio Francisco / Engineering Team",
+  "description": "Google Drive bisync, Docs export and encrypted offsite backup monitor for the Orbital theme",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Google Drive",
+    "description": "Google Drive sync and encrypted offsite backup status",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showOnlyOnAnomaly": true,
+      "panelWidth": 460
+    }
+  },
+  "license": "MIT"
+}
