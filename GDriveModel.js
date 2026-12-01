@@ -41,6 +41,53 @@ var STATUS_TIMEOUT_MS = 15000;
 var ACTION_TIMEOUT_MS = 30000;
 var PAUSE_DURATIONS = ["1h", "24h", "7d"];
 var DEFAULT_PAUSE_DURATION = "24h";
+var MAX_PANEL_HEIGHT_RATIO = 0.70;
+var MIN_PANEL_HEIGHT = 220;
+
+function usableScreenHeight(screenHeight, barThickness, edgeInset) {
+  var h = Number(screenHeight);
+  if (!isFinite(h) || h <= 0) return 0;
+  var barT = Math.max(0, Number(barThickness) || 0);
+  var inset = Math.max(0, Number(edgeInset) || 0);
+  return Math.max(0, h - barT - inset * 2);
+}
+
+function maxPanelHeight(screenHeight, barThickness, edgeInset, maxRatio) {
+  var usable = usableScreenHeight(screenHeight, barThickness, edgeInset);
+  if (usable <= 0) return 0;
+  var ratio = (typeof maxRatio === "number" && isFinite(maxRatio) && maxRatio > 0 && maxRatio <= 1)
+    ? maxRatio
+    : MAX_PANEL_HEIGHT_RATIO;
+  var capped = Math.round(usable * ratio);
+  return Math.min(usable, Math.max(MIN_PANEL_HEIGHT, capped));
+}
+
+function formatStatValue(val, locale) {
+  return (val !== null && val !== undefined) ? String(val) : tr("N/D", null, locale);
+}
+
+function syncMetricBlocks(counts, locale) {
+  var c = counts || {};
+  var conflicts = Number(c.conflicts || 0);
+  var errors = Number(c.errors || 0);
+  return [
+    { key: "transferred", label: tr("Transferred", null, locale), value: formatStatValue(c.transferred, locale), warn: false, alert: false },
+    { key: "deleted", label: tr("Deleted", null, locale), value: formatStatValue(c.deleted, locale), warn: false, alert: false },
+    { key: "conflicts", label: tr("Conflicts", null, locale), value: formatStatValue(c.conflicts, locale), warn: conflicts > 0, alert: false },
+    { key: "errors", label: tr("Errors", null, locale), value: formatStatValue(c.errors, locale), warn: false, alert: errors > 0 }
+  ];
+}
+
+function backupMetricBlocks(summary, locale) {
+  var s = summary || {};
+  var envFailed = Number(s.env_failed || 0);
+  return [
+    { key: "postgres_dumps", label: tr("Postgres dumps", null, locale), value: formatStatValue(s.postgres_dumps, locale), warn: false, alert: false },
+    { key: "ai_memory_archives", label: tr("ai-memory archives", null, locale), value: formatStatValue(s.ai_memory_archives, locale), warn: false, alert: false },
+    { key: "env_sent", label: tr(".env sent", null, locale), value: formatStatValue(s.env_sent, locale), warn: false, alert: false },
+    { key: "env_failed", label: tr(".env failed", null, locale), value: formatStatValue(s.env_failed, locale), warn: false, alert: envFailed > 0 }
+  ];
+}
 
 var VALID_OVERALL = {
   ok: true,
@@ -808,6 +855,12 @@ if (typeof module !== "undefined" && module.exports) {
     ACTION_TIMEOUT_MS: ACTION_TIMEOUT_MS,
     PAUSE_DURATIONS: PAUSE_DURATIONS,
     DEFAULT_PAUSE_DURATION: DEFAULT_PAUSE_DURATION,
+    MAX_PANEL_HEIGHT_RATIO: MAX_PANEL_HEIGHT_RATIO,
+    MIN_PANEL_HEIGHT: MIN_PANEL_HEIGHT,
+    usableScreenHeight: usableScreenHeight,
+    maxPanelHeight: maxPanelHeight,
+    syncMetricBlocks: syncMetricBlocks,
+    backupMetricBlocks: backupMetricBlocks,
     LOCAL_ICONS: LOCAL_ICONS,
     isSectionConfigured: isSectionConfigured,
     hasAnyConfiguredSection: hasAnyConfiguredSection,
