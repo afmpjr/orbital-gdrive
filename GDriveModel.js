@@ -48,7 +48,8 @@ var VALID_OVERALL = {
   warning: true,
   error: true,
   paused: true,
-  never: true
+  never: true,
+  not_configured: true
 };
 
 var VALID_UNIT_STATES = {
@@ -57,7 +58,8 @@ var VALID_UNIT_STATES = {
   warning: true,
   error: true,
   paused: true,
-  never: true
+  never: true,
+  not_configured: true
 };
 
 var LOCAL_ICONS = [
@@ -129,8 +131,24 @@ function normalizeLog(rawLog, limit) {
   return out;
 }
 
+function isSectionConfigured(section) {
+  if (!section || typeof section !== "object") return false;
+  var st = String(section.state || "").trim().toLowerCase();
+  return st !== "" && st !== "not_configured";
+}
+
+function hasAnyConfiguredSection(statusObj) {
+  if (!statusObj || typeof statusObj !== "object") return false;
+  return isSectionConfigured(statusObj.sync)
+    || isSectionConfigured(statusObj.export)
+    || isSectionConfigured(statusObj.backup);
+}
+
 function deriveOverallFromUnits(syncState, exportState, backupState, isPaused) {
-  var states = [syncState, exportState, backupState];
+  var states = [syncState, exportState, backupState].filter(function(s) {
+    return s && s !== "not_configured";
+  });
+  if (states.length === 0) return "not_configured";
   if (states.indexOf("error") !== -1) return "error";
   if (states.indexOf("warning") !== -1 || states.indexOf("never") !== -1) return "warning";
   if (states.indexOf("syncing") !== -1) return "syncing";
@@ -278,7 +296,7 @@ function shouldShowBarWidget(overall, showOnlyOnAnomaly, hasInitialRead) {
   if (showOnlyOnAnomaly === false) return true;
   if (hasInitialRead === false) return false;
   var ov = String(overall || "").trim().toLowerCase();
-  if (ov === "ok" || ov === "never") return false;
+  if (ov === "ok" || ov === "never" || ov === "not_configured") return false;
   return true;
 }
 
@@ -320,6 +338,8 @@ function badgeTextForStatus(overall, locale) {
     return tr("PAUSED", null, locale);
   case "never":
     return tr("NEVER RUN", null, locale);
+  case "not_configured":
+    return tr("NOT CONFIGURED", null, locale);
   default:
     return tr("UNAVAILABLE", null, locale);
   }
@@ -339,6 +359,8 @@ function unitStateLabel(state, locale) {
     return tr("Paused", null, locale);
   case "never":
     return tr("Never", null, locale);
+  case "not_configured":
+    return tr("Not configured", null, locale);
   default:
     return tr("Unavailable", null, locale);
   }
@@ -511,6 +533,8 @@ function tooltipFor(statusObj, overall, locale, nowEpochMs, tzOffsetMinutes) {
   }
   case "never":
     return tr("Google Drive: Never synced", null, locale);
+  case "not_configured":
+    return tr("Google Drive: Not configured", null, locale);
   default:
     return tr("Google Drive: Status unavailable", null, locale);
   }
@@ -785,6 +809,8 @@ if (typeof module !== "undefined" && module.exports) {
     PAUSE_DURATIONS: PAUSE_DURATIONS,
     DEFAULT_PAUSE_DURATION: DEFAULT_PAUSE_DURATION,
     LOCAL_ICONS: LOCAL_ICONS,
+    isSectionConfigured: isSectionConfigured,
+    hasAnyConfiguredSection: hasAnyConfiguredSection,
     parseStatus: parseStatus,
     normalizeLog: normalizeLog,
     resolveOverallStatus: resolveOverallStatus,

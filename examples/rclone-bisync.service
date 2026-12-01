@@ -1,0 +1,15 @@
+[Unit]
+Description=Bidirectional Google Drive sync (rclone bisync)
+After=network-online.target
+Wants=network-online.target
+# Ensure local directory and sentinel exist before syncing (create RCLONE_TEST on both sides first).
+ConditionPathExists=%h/GoogleDrive/RCLONE_TEST
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/gdrive-bisync %h/.cache/rclone/bisync
+ExecStart=/usr/bin/flock -E 75 -n %t/gdrive-status.lock /usr/bin/rclone bisync gdrive: %h/GoogleDrive --workdir %h/.cache/rclone/bisync --check-access --check-filename RCLONE_TEST --max-delete 20 --conflict-resolve newer --conflict-loser num --drive-skip-gdocs --drive-skip-shortcuts --drive-skip-dangling-shortcuts --drive-use-trash --resilient --recover --log-level INFO --log-file %h/.local/state/gdrive-bisync/gdrive-bisync.log
+# Exit 75 means another job holds the shared lock (not treated as a failure).
+SuccessExitStatus=75

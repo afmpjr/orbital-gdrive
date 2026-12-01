@@ -5,7 +5,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SHELL_SRC="${OMARCHY_SHELL_DIR:-/usr/share/omarchy/shell}"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/gdrive-qml-smoke.XXXXXX")"
+BASE_TMP="${TEST_TMPDIR:-${TMPDIR:-/tmp}}"
+mkdir -p "$BASE_TMP"
+WORK="$(mktemp -d "$BASE_TMP/gdrive-qml-smoke.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 if command -v omarchy-plugin-validate >/dev/null 2>&1; then
@@ -63,17 +65,26 @@ payload = {
         "export_size_bytes": 141076635,
     },
     "backup": {
-        "state": "ok",
-        "last_run": {"started_at": "2026-12-01T03:00:00Z", "finished_at": "2026-12-01T03:02:10Z", "duration_s": 130, "result": "success", "exit_code": 0},
-        "next_run": "2026-12-02T03:00:00Z",
-        "timer_active": True,
+        "state": "not_configured" if mode == "not_configured" else "ok",
+        "last_run": None if mode == "not_configured" else {"started_at": "2026-12-01T03:00:00Z", "finished_at": "2026-12-01T03:02:10Z", "duration_s": 130, "result": "success", "exit_code": 0},
+        "next_run": None if mode == "not_configured" else "2026-12-02T03:00:00Z",
+        "timer_active": mode != "not_configured",
         "last_log_summary": {"postgres_dumps": 3, "ai_memory_archives": 1, "env_sent": 25, "env_failed": 0, "failed_stages": []},
         "remote_size_bytes": None,
     },
     "disk": {"mount": "/tmp", "total_bytes": 678081269760, "free_bytes": 389947879424, "used_percent": 42.4},
     "paused": {"is_paused": mode == "paused", "since": "2026-12-01T09:00:00Z" if mode == "paused" else None, "resume_at": "2026-12-02T09:00:00Z" if mode == "paused" else None},
-    "log": logs,
+    "log": [] if mode == "not_configured" else logs,
 }
+if mode == "not_configured":
+    payload["sync"]["state"] = "not_configured"
+    payload["sync"]["last_run"] = None
+    payload["sync"]["next_run"] = None
+    payload["sync"]["timer_active"] = False
+    payload["export"]["state"] = "not_configured"
+    payload["export"]["last_run"] = None
+    payload["export"]["next_run"] = None
+    payload["export"]["timer_active"] = False
 print(json.dumps(payload))
 PY
   exit 0
@@ -187,6 +198,7 @@ run_case() {
 
 run_case "ok" "ok" "false"
 run_case "never" "never" "false"
+run_case "not_configured" "not_configured" "false"
 run_case "syncing" "syncing" "true"
 run_case "warning" "warning" "true"
 run_case "error" "error" "true"

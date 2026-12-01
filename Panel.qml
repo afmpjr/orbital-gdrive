@@ -94,6 +94,9 @@ Panel {
       onOpenFolderRequested: function(dirPath) {
         if (root.hostWidget && typeof root.hostWidget.openFolder === "function") root.hostWidget.openFolder(dirPath)
       }
+      onOpenDocRequested: function(docPath) {
+        if (root.hostWidget && typeof root.hostWidget.openDoc === "function") root.hostWidget.openDoc(docPath)
+      }
       onCloseRequested: root.close()
     }
   }
